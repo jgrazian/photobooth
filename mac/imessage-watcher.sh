@@ -17,6 +17,8 @@
 #   PHOTOBOOTH_OUTBOX         outbox folder to watch   (default: /Volumes/outbox)
 #   PHOTOBOOTH_POLL_SECONDS   poll interval in seconds (default: 3)
 #   PHOTOBOOTH_GREETING       text sent before the image ("" to send no text)
+#   PHOTOBOOTH_SEND_ATTEMPTS  send tries before failing the job (default: 3)
+#   PHOTOBOOTH_SEND_RETRY_SECONDS  wait between send attempts (default: 5)
 #
 # Staying awake:
 #   This script re-execs itself under `caffeinate` so the Mac won't idle-sleep
@@ -42,6 +44,13 @@ fi
 POLL_SECONDS="${PHOTOBOOTH_POLL_SECONDS:-3}"
 GREETING="${PHOTOBOOTH_GREETING:-Thanks for visiting the photobooth! Here is your photo 📸}"
 
+# How many times to attempt the Messages send before giving up and moving the
+# job to failed/, and how long to wait between attempts. The send can fail
+# transiently (Messages not ready, buddy lookup hiccup, AppleScript timeout);
+# retrying usually clears it.
+SEND_ATTEMPTS="${PHOTOBOOTH_SEND_ATTEMPTS:-3}"
+SEND_RETRY_SECONDS="${PHOTOBOOTH_SEND_RETRY_SECONDS:-5}"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SENDER="$SCRIPT_DIR/send-imessage.applescript"
 
@@ -52,6 +61,29 @@ SENDER="$SCRIPT_DIR/send-imessage.applescript"
 STAGE_DIR="${PHOTOBOOTH_STAGE_DIR:-$HOME/Pictures/photobooth-staging}"
 
 log() { printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
+
+# Send one item (a text or a file) to a buddy, retrying transient failures.
+# Usage: send_with_retry <phone> <text|file> <payload> <label-for-logs>
+# Returns 0 once a send succeeds; non-zero if every attempt fails, with the
+# last error left in LAST_SEND_ERR for the caller to log.
+LAST_SEND_ERR=""
+send_with_retry() {
+	local phone="$1" kind="$2" payload="$3" label="$4"
+	local err rc attempt
+	for (( attempt = 1; attempt <= SEND_ATTEMPTS; attempt++ )); do
+		err="$(osascript "$SENDER" "$phone" "$kind" "$payload" 2>&1 >/dev/null)"
+		rc=$?
+		if [[ $rc -eq 0 ]]; then
+			return 0
+		fi
+		log "RETRY $label: send failed (attempt $attempt/$SEND_ATTEMPTS): ${err:-osascript error}"
+		if (( attempt < SEND_ATTEMPTS )); then
+			sleep "$SEND_RETRY_SECONDS"
+		fi
+	done
+	LAST_SEND_ERR="${err:-osascript error}"
+	return 1
+}
 
 if [[ ! -f "$SENDER" ]]; then
 	log "ERROR: sender script not found at $SENDER"
@@ -122,18 +154,29 @@ process_one() {
 	mv -f "$staging" "$staged"
 	log "SEND $base -> $phone (staged $staged, $staged_size bytes)"
 
-	local err
-	err="$(osascript "$SENDER" "$phone" "$staged" "$GREETING" 2>&1 >/dev/null)"
-	local rc=$?
-	if [[ $rc -eq 0 ]]; then
-		rm -f "$staged"
-		mv -f "$img" "$phone_file" "$OUTBOX/sent/" 2>/dev/null
-		log "OK   $base"
-	else
+	# Send the greeting and the image as independent steps, each with its own
+	# retry loop, so a retry only re-sends whichever piece failed — a guest never
+	# gets a duplicate greeting just because the image attach hiccuped. The
+	# greeting goes first; the sender's trailing delay spaces it from the image
+	# so Messages doesn't drop the second send.
+	if [[ -n "$GREETING" ]]; then
+		if ! send_with_retry "$phone" text "$GREETING" "$base greeting"; then
+			mv -f "$img" "$phone_file" "$OUTBOX/failed/" 2>/dev/null
+			log "FAIL $base: greeting send failed after $SEND_ATTEMPTS attempts: $LAST_SEND_ERR (staged copy kept at $staged)"
+			return
+		fi
+	fi
+
+	if ! send_with_retry "$phone" file "$staged" "$base image"; then
 		# Leave the staged copy in place so it can be inspected after a failure.
 		mv -f "$img" "$phone_file" "$OUTBOX/failed/" 2>/dev/null
-		log "FAIL $base: ${err:-osascript error} (staged copy kept at $staged)"
+		log "FAIL $base: image send failed after $SEND_ATTEMPTS attempts: $LAST_SEND_ERR (staged copy kept at $staged)"
+		return
 	fi
+
+	rm -f "$staged"
+	mv -f "$img" "$phone_file" "$OUTBOX/sent/" 2>/dev/null
+	log "OK   $base"
 }
 
 log "watching $OUTBOX every ${POLL_SECONDS}s (sent/ + failed/ in use). Ctrl-C to stop."

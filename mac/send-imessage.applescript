@@ -1,7 +1,12 @@
--- Send a file (and an optional greeting) to a phone number through the macOS
--- Messages app over iMessage, using the native Messages scripting API.
+-- Send a single item — either a text or a file — to a phone number through the
+-- macOS Messages app over iMessage, using the native Messages scripting API.
 --
--- Usage:  osascript send-imessage.applescript "<phone>" "<file path>" ["<greeting>"]
+-- Usage:
+--   osascript send-imessage.applescript "<phone>" text "<message>"
+--   osascript send-imessage.applescript "<phone>" file "<file path>"
+--
+-- Sending one item per invocation lets the watcher retry the greeting and the
+-- image independently, so a retry only re-sends whichever piece failed.
 --
 -- IMPORTANT — file location: on recent macOS the native `send <file>` only
 -- attaches reliably when the file lives in a location Messages is allowed to
@@ -18,28 +23,22 @@
 --     your iPhone for this Mac; otherwise only iMessage-capable numbers work.
 
 on run argv
-	if (count of argv) < 2 then error "need: <phone> <file path> [greeting]"
+	if (count of argv) < 3 then error "need: <phone> <text|file> <payload>"
 	set targetPhone to item 1 of argv
-	set filePath to item 2 of argv
-	set greeting to ""
-	if (count of argv) > 2 then set greeting to item 3 of argv
-
-	set theFile to POSIX file filePath
+	set sendKind to item 2 of argv
+	set payload to item 3 of argv
 
 	tell application "Messages"
 		set targetService to 1st service whose service type = iMessage
 		set targetBuddy to buddy targetPhone of targetService
-		if greeting is not "" then
-			send greeting to targetBuddy
-			-- Messages drops a second send fired immediately after the first;
-			-- give the greeting time to flush before sending the attachment,
-			-- otherwise the image silently fails to attach.
-			delay 2
+		if sendKind is "file" then
+			send (POSIX file payload) to targetBuddy
+		else
+			send payload to targetBuddy
 		end if
-		send theFile to targetBuddy
-		-- Let the attachment hand off to Messages before this script exits, so
-		-- the watcher doesn't move the staged copy out from under an in-flight
-		-- send.
+		-- Let the send hand off to Messages before this script exits: an
+		-- attachment needs time to attach, and a following send must be spaced
+		-- out or Messages drops it.
 		delay 2
 	end tell
 end run
