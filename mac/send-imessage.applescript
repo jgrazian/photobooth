@@ -28,11 +28,18 @@ on run argv
 	set sendKind to item 2 of argv
 	set payload to item 3 of argv
 
+	-- Resolve the file reference OUTSIDE the Messages tell block. Inside
+	-- `tell application "Messages"` the `file`/`POSIX file` term is shadowed by
+	-- Messages' own dictionary, which yields a bad reference and the attachment
+	-- silently fails to send (the text still goes through).
+	set theFile to missing value
+	if sendKind is "file" then set theFile to POSIX file payload
+
 	tell application "Messages"
 		set targetService to 1st service whose service type = iMessage
 		set targetBuddy to buddy targetPhone of targetService
 		if sendKind is "file" then
-			send (POSIX file payload) to targetBuddy
+			send theFile to targetBuddy
 		else
 			send payload to targetBuddy
 		end if
