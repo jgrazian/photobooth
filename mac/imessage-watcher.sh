@@ -16,13 +16,13 @@
 # Configuration (environment variables):
 #   PHOTOBOOTH_OUTBOX         outbox folder to watch   (default: /Volumes/outbox)
 #   PHOTOBOOTH_POLL_SECONDS   poll interval in seconds (default: 3)
-#   PHOTOBOOTH_GREETING       text sent before the image ("" to send no text)
+#   PHOTOBOOTH_GREETING       text sent after the image ("" to send no text)
 #   PHOTOBOOTH_SEND_ATTEMPTS  send tries before failing the job (default: 3)
 #   PHOTOBOOTH_SEND_RETRY_SECONDS  wait between send attempts (default: 5)
 #
 # Optional AI caption (a local vision model comments on each photo, sent as an
-# extra text after the greeting and before the image — best-effort, a failure
-# here never blocks the photo):
+# extra text after the image and greeting — best-effort, a failure here never
+# blocks the photo):
 #   PHOTOBOOTH_LLM_ENABLED        1 to enable, 0 to disable        (default: 1)
 #   PHOTOBOOTH_LLM_URL            OpenAI-compatible chat endpoint
 #                                 (default: http://localhost:1234/v1/chat/completions)
@@ -38,9 +38,15 @@
 
 set -uo pipefail
 
+# One-shot caption self-test (no outbox, no iMessage, no caffeinate):
+#   PHOTOBOOTH_CAPTION_TEST=~/Downloads/photo.jpg ./mac/imessage-watcher.sh
+# Runs the AI caption on that one image, prints the result, and exits. Handy for
+# trying out LLM_PROMPTS and the system prompt without sending anything.
+CAPTION_TEST="${PHOTOBOOTH_CAPTION_TEST:-}"
+
 # Re-exec under caffeinate so idle/display/disk/system sleep is held off while
-# the loop runs.
-if [[ "${PHOTOBOOTH_CAFFEINATED:-}" != "1" ]]; then
+# the loop runs. Skipped for the caption self-test, which is a quick one-shot.
+if [[ -z "$CAPTION_TEST" && "${PHOTOBOOTH_CAFFEINATED:-}" != "1" ]]; then
 	exec env PHOTOBOOTH_CAFFEINATED=1 caffeinate -dimsu "$0" "$@"
 fi
 
@@ -65,12 +71,12 @@ SEND_RETRY_SECONDS="${PHOTOBOOTH_SEND_RETRY_SECONDS:-5}"
 
 # --- Optional AI caption ----------------------------------------------------
 # A local vision model looks at each photo and writes a short line that we send
-# as its own text, after the greeting and before the image. Entirely
+# as its own text, after the image and greeting. Entirely
 # best-effort: if disabled, unreachable, or it returns nothing, the photo still
 # goes out exactly as before.
 LLM_ENABLED="${PHOTOBOOTH_LLM_ENABLED:-1}"
 LLM_URL="${PHOTOBOOTH_LLM_URL:-http://localhost:1234/v1/chat/completions}"
-LLM_MODEL="${PHOTOBOOTH_LLM_MODEL:-google/gemma-4-31b}"
+LLM_MODEL="${PHOTOBOOTH_LLM_MODEL:-google/gemma-4-26b-a4b-qat}"
 LLM_TIMEOUT="${PHOTOBOOTH_LLM_TIMEOUT:-60}"
 
 # The system prompt sets the model's voice/role. Override with
@@ -78,16 +84,16 @@ LLM_TIMEOUT="${PHOTOBOOTH_LLM_TIMEOUT:-60}"
 # NOTE: avoid apostrophes/single quotes in this default — bash interprets quote
 # characters inside a ${VAR:-default} word even within double quotes, which
 # breaks parsing. (An override via PHOTOBOOTH_LLM_SYSTEM_PROMPT has no such limit.)
-LLM_SYSTEM_PROMPT="${PHOTOBOOTH_LLM_SYSTEM_PROMPT:-You are a witty, warm photobooth host. You are shown a photobooth picture of a guest. Reply with ONE short, upbeat sentence (max 20 words) reacting to what you actually see in the photo, as if handing them their print. Keep it kind and fun, no hashtags, no quotation marks, at most one emoji.}"
+LLM_SYSTEM_PROMPT="${PHOTOBOOTH_LLM_SYSTEM_PROMPT:-You are a witty, warm photobooth host. You are shown a photobooth picture of the guests. Reply with a response incorporating the task using the image as context. The wackier the response the better! It is Hannah and Johns Wedding today! The people in the image are not necessarily Hannah and John, they are wedding guests. Keep it kind and fun, no hashtags, no quotation marks, at most one emoji.}"
 
 # The user prompts the model is given alongside the image. One is picked at
 # random per photo, so the captions vary. Edit / add / remove freely.
 LLM_PROMPTS=(
-	"Here's a guest's photobooth photo — give them a fun one-line caption."
-	"React to this photobooth picture in one playful sentence."
+	"Write a haiku about moving to Rwanda or Africa, Hannah and John."
 	"Write a warm, witty one-liner to send with this photo."
-	"What's a cheerful one-line comment about this photobooth shot?"
-	"Hype up the people in this photo with a single upbeat line."
+	"Acting as a fun secret agent, write a short fun wedding party mission for the guests in this photo to do at the party."
+	"Pick one person from the photo and write a fun, light-hearted roast about them."
+	"Write a compliment to the people in this photo, compare them to a celebrity at the Oscars!"
 )
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -182,6 +188,27 @@ generate_comment() {
 	GENERATED_COMMENT="$content"
 }
 
+# Run the one-shot caption self-test and exit, before any outbox/sender setup so
+# it works without the share mounted or Messages configured.
+if [[ -n "$CAPTION_TEST" ]]; then
+	if [[ ! -f "$CAPTION_TEST" ]]; then
+		log "ERROR: PHOTOBOOTH_CAPTION_TEST image not found: $CAPTION_TEST"
+		exit 1
+	fi
+	if ! command -v jq >/dev/null 2>&1; then
+		log "ERROR: jq is required for captions but was not found"
+		exit 1
+	fi
+	log "caption test: $CAPTION_TEST  (model=$LLM_MODEL, url=$LLM_URL)"
+	generate_comment "$CAPTION_TEST" "test"
+	if [[ -n "$GENERATED_COMMENT" ]]; then
+		log "CAPTION: $GENERATED_COMMENT"
+		exit 0
+	fi
+	log "no caption produced (see any WARN above)"
+	exit 1
+fi
+
 if [[ ! -f "$SENDER" ]]; then
 	log "ERROR: sender script not found at $SENDER"
 	exit 1
@@ -258,35 +285,42 @@ process_one() {
 	mv -f "$staging" "$staged"
 	log "SEND $base -> $phone (staged $staged, $staged_size bytes)"
 
-	# Send the greeting and the image as independent steps, each with its own
-	# retry loop, so a retry only re-sends whichever piece failed — a guest never
-	# gets a duplicate greeting just because the image attach hiccuped. The
-	# greeting goes first; the sender's trailing delay spaces it from the image
-	# so Messages doesn't drop the second send.
-	if [[ -n "$GREETING" ]]; then
-		if ! send_with_retry "$phone" text "$GREETING" "$base greeting"; then
-			mv -f "$img" "$phone_file" "$OUTBOX/failed/" 2>/dev/null
-			log "FAIL $base: greeting send failed after $SEND_ATTEMPTS attempts: $LAST_SEND_ERR (staged copy kept at $staged)"
-			return
-		fi
-	fi
-
-	# Ask the local model to comment on the photo and send that as its own text
-	# between the greeting and the image. Best-effort: a model or send failure
-	# here is logged and skipped so it never holds up the photo itself.
-	generate_comment "$staged" "$base caption"
-	if [[ -n "$GENERATED_COMMENT" ]]; then
-		log "CAPTION $base: $GENERATED_COMMENT"
-		if ! send_with_retry "$phone" text "$GENERATED_COMMENT" "$base caption"; then
-			log "WARN $base: caption send failed after $SEND_ATTEMPTS attempts: $LAST_SEND_ERR (continuing without it)"
-		fi
-	fi
-
+	# Send the image and the texts as independent steps, each with its own retry
+	# loop, so a retry only re-sends whichever piece failed — a guest never gets a
+	# duplicate greeting just because the image attach hiccuped. The image goes
+	# first, then the greeting and AI caption follow; the sender's trailing delay
+	# spaces each send so Messages doesn't drop the next one.
 	if ! send_with_retry "$phone" file "$staged" "$base image"; then
 		# Leave the staged copy in place so it can be inspected after a failure.
 		mv -f "$img" "$phone_file" "$OUTBOX/failed/" 2>/dev/null
 		log "FAIL $base: image send failed after $SEND_ATTEMPTS attempts: $LAST_SEND_ERR (staged copy kept at $staged)"
 		return
+	fi
+
+	# Ask the local model to comment on the photo, then send the greeting and that
+	# caption together as a single text. Generating the caption is best-effort: if
+	# the model is disabled, unreachable, or returns nothing, we just send the
+	# greeting on its own.
+	generate_comment "$staged" "$base caption"
+	if [[ -n "$GENERATED_COMMENT" ]]; then
+		log "CAPTION $base: $GENERATED_COMMENT"
+	fi
+
+	# Join greeting + caption into one message, separated by a blank line when both
+	# are present; either may be empty.
+	local message=""
+	if [[ -n "$GREETING" && -n "$GENERATED_COMMENT" ]]; then
+		printf -v message '%s\n\n%s' "$GREETING" "$GENERATED_COMMENT"
+	else
+		message="${GREETING}${GENERATED_COMMENT}"
+	fi
+
+	if [[ -n "$message" ]]; then
+		if ! send_with_retry "$phone" text "$message" "$base greeting"; then
+			mv -f "$img" "$phone_file" "$OUTBOX/failed/" 2>/dev/null
+			log "FAIL $base: greeting send failed after $SEND_ATTEMPTS attempts: $LAST_SEND_ERR (staged copy kept at $staged)"
+			return
+		fi
 	fi
 
 	rm -f "$staged"
