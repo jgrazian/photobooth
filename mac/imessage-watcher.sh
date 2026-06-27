@@ -20,6 +20,18 @@
 #   PHOTOBOOTH_SEND_ATTEMPTS  send tries before failing the job (default: 3)
 #   PHOTOBOOTH_SEND_RETRY_SECONDS  wait between send attempts (default: 5)
 #
+# Optional AI caption (a local vision model comments on each photo, sent as an
+# extra text after the greeting and before the image — best-effort, a failure
+# here never blocks the photo):
+#   PHOTOBOOTH_LLM_ENABLED        1 to enable, 0 to disable        (default: 1)
+#   PHOTOBOOTH_LLM_URL            OpenAI-compatible chat endpoint
+#                                 (default: http://localhost:1234/v1/chat/completions)
+#   PHOTOBOOTH_LLM_MODEL          model name to request    (default: google/gemma-4-31b)
+#   PHOTOBOOTH_LLM_SYSTEM_PROMPT  system prompt for the caption (see default below)
+#   PHOTOBOOTH_LLM_TIMEOUT        seconds to wait on the model  (default: 60)
+# The list of user prompts the model is given (one is picked at random per
+# photo) is the LLM_PROMPTS array defined in this script — edit it there.
+#
 # Staying awake:
 #   This script re-execs itself under `caffeinate` so the Mac won't idle-sleep
 #   while the loop runs. Keep it on AC power for long events.
@@ -50,6 +62,33 @@ GREETING="${PHOTOBOOTH_GREETING:-Thanks for visiting the photobooth! Here is you
 # retrying usually clears it.
 SEND_ATTEMPTS="${PHOTOBOOTH_SEND_ATTEMPTS:-3}"
 SEND_RETRY_SECONDS="${PHOTOBOOTH_SEND_RETRY_SECONDS:-5}"
+
+# --- Optional AI caption ----------------------------------------------------
+# A local vision model looks at each photo and writes a short line that we send
+# as its own text, after the greeting and before the image. Entirely
+# best-effort: if disabled, unreachable, or it returns nothing, the photo still
+# goes out exactly as before.
+LLM_ENABLED="${PHOTOBOOTH_LLM_ENABLED:-1}"
+LLM_URL="${PHOTOBOOTH_LLM_URL:-http://localhost:1234/v1/chat/completions}"
+LLM_MODEL="${PHOTOBOOTH_LLM_MODEL:-google/gemma-4-31b}"
+LLM_TIMEOUT="${PHOTOBOOTH_LLM_TIMEOUT:-60}"
+
+# The system prompt sets the model's voice/role. Override with
+# PHOTOBOOTH_LLM_SYSTEM_PROMPT, or edit the default here.
+# NOTE: avoid apostrophes/single quotes in this default — bash interprets quote
+# characters inside a ${VAR:-default} word even within double quotes, which
+# breaks parsing. (An override via PHOTOBOOTH_LLM_SYSTEM_PROMPT has no such limit.)
+LLM_SYSTEM_PROMPT="${PHOTOBOOTH_LLM_SYSTEM_PROMPT:-You are a witty, warm photobooth host. You are shown a photobooth picture of a guest. Reply with ONE short, upbeat sentence (max 20 words) reacting to what you actually see in the photo, as if handing them their print. Keep it kind and fun, no hashtags, no quotation marks, at most one emoji.}"
+
+# The user prompts the model is given alongside the image. One is picked at
+# random per photo, so the captions vary. Edit / add / remove freely.
+LLM_PROMPTS=(
+	"Here's a guest's photobooth photo — give them a fun one-line caption."
+	"React to this photobooth picture in one playful sentence."
+	"Write a warm, witty one-liner to send with this photo."
+	"What's a cheerful one-line comment about this photobooth shot?"
+	"Hype up the people in this photo with a single upbeat line."
+)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SENDER="$SCRIPT_DIR/send-imessage.applescript"
@@ -85,9 +124,74 @@ send_with_retry() {
 	return 1
 }
 
+# Ask the local vision model for a one-line caption about a photo.
+# Usage: generate_comment <jpg-path> <label-for-logs>
+# Sets GENERATED_COMMENT to the model's line (trimmed), or "" if disabled, the
+# model is unreachable, or it returns nothing. Never fails the caller — the
+# caption is a nice-to-have, so any problem just yields an empty comment.
+GENERATED_COMMENT=""
+generate_comment() {
+	local img="$1" label="$2"
+	GENERATED_COMMENT=""
+	[[ "$LLM_ENABLED" == "1" ]] || return 0
+
+	# Pick one prompt at random from the editable list.
+	local prompt="${LLM_PROMPTS[RANDOM % ${#LLM_PROMPTS[@]}]}"
+
+	# Build the request body in a temp file. The base64 image is large, so we
+	# keep it out of argv (jq --rawfile, curl -d @file) to avoid ARG_MAX limits.
+	local b64_file="$img.b64" req_file="$img.req" resp
+	{ printf 'data:image/jpeg;base64,'; base64 < "$img" | tr -d '\n'; } > "$b64_file" 2>/dev/null || {
+		log "WARN $label: could not base64-encode image for caption; skipping"
+		rm -f "$b64_file"; return 0
+	}
+	jq -n \
+		--arg model "$LLM_MODEL" \
+		--arg sys "$LLM_SYSTEM_PROMPT" \
+		--arg prompt "$prompt" \
+		--rawfile img "$b64_file" \
+		'{model: $model,
+		  messages: [
+		    {role: "system", content: $sys},
+		    {role: "user", content: [
+		      {type: "text", text: $prompt},
+		      {type: "image_url", image_url: {url: $img}}
+		    ]}
+		  ]}' > "$req_file" 2>/dev/null
+	rm -f "$b64_file"
+
+	resp="$(curl -sS --max-time "$LLM_TIMEOUT" \
+		-H 'Content-Type: application/json' \
+		--data @"$req_file" "$LLM_URL" 2>&1)"
+	local rc=$?
+	rm -f "$req_file"
+	if [[ $rc -ne 0 ]]; then
+		log "WARN $label: caption model request failed (rc=$rc): ${resp:-no response}; skipping"
+		return 0
+	fi
+
+	# OpenAI-compatible shape: .choices[0].message.content
+	local content
+	content="$(printf '%s' "$resp" | jq -r '.choices[0].message.content // empty' 2>/dev/null)"
+	# Trim leading/trailing whitespace and surrounding quotes the model may add.
+	content="$(printf '%s' "$content" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//')"
+	if [[ -z "$content" ]]; then
+		log "WARN $label: caption model returned no usable text; skipping"
+		return 0
+	fi
+	GENERATED_COMMENT="$content"
+}
+
 if [[ ! -f "$SENDER" ]]; then
 	log "ERROR: sender script not found at $SENDER"
 	exit 1
+fi
+
+# The AI caption builds/parses JSON with jq. If it's missing, don't fail the
+# whole watcher — just disable captions and carry on sending photos.
+if [[ "$LLM_ENABLED" == "1" ]] && ! command -v jq >/dev/null 2>&1; then
+	log "WARN: jq not found; AI captions disabled (install jq to enable)"
+	LLM_ENABLED=0
 fi
 
 mkdir -p "$OUTBOX/sent" "$OUTBOX/failed" || {
@@ -164,6 +268,17 @@ process_one() {
 			mv -f "$img" "$phone_file" "$OUTBOX/failed/" 2>/dev/null
 			log "FAIL $base: greeting send failed after $SEND_ATTEMPTS attempts: $LAST_SEND_ERR (staged copy kept at $staged)"
 			return
+		fi
+	fi
+
+	# Ask the local model to comment on the photo and send that as its own text
+	# between the greeting and the image. Best-effort: a model or send failure
+	# here is logged and skipped so it never holds up the photo itself.
+	generate_comment "$staged" "$base caption"
+	if [[ -n "$GENERATED_COMMENT" ]]; then
+		log "CAPTION $base: $GENERATED_COMMENT"
+		if ! send_with_retry "$phone" text "$GENERATED_COMMENT" "$base caption"; then
+			log "WARN $base: caption send failed after $SEND_ATTEMPTS attempts: $LAST_SEND_ERR (continuing without it)"
 		fi
 	fi
 

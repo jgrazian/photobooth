@@ -64,6 +64,26 @@ moves finished jobs into `sent/` (or `failed/`). Configure it with
 `PHOTOBOOTH_POLL_SECONDS` (default `3`) and `PHOTOBOOTH_GREETING` (the text sent
 before the image; `""` to send only the image).
 
+**Optional AI caption.** If you have a local vision model with an
+OpenAI-compatible `/v1/chat/completions` endpoint (e.g. LM Studio on
+`http://localhost:1234`), the watcher can show it each photo and send the
+model's one-line reaction as an extra text — between the greeting and the image.
+It's best-effort: if the model is disabled, unreachable, or returns nothing, the
+photo still goes out unchanged.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PHOTOBOOTH_LLM_ENABLED` | `1` | `1` to enable captions, `0` to turn off |
+| `PHOTOBOOTH_LLM_URL` | `http://localhost:1234/v1/chat/completions` | OpenAI-compatible chat endpoint |
+| `PHOTOBOOTH_LLM_MODEL` | `google/gemma-4-31b` | model name to request |
+| `PHOTOBOOTH_LLM_SYSTEM_PROMPT` | (a witty photobooth-host prompt) | the model's voice/role |
+| `PHOTOBOOTH_LLM_TIMEOUT` | `60` | seconds to wait on the model |
+
+The set of user prompts (one is picked at random per photo, so captions vary) is
+the `LLM_PROMPTS` array near the top of `mac/imessage-watcher.sh` — edit it there.
+Captions require `jq`; if it isn't installed the watcher logs a warning and keeps
+sending photos without captions.
+
 **Mac requirements / gotchas:**
 
 - Messages.app must be signed in to iMessage.
