@@ -131,18 +131,18 @@ send_with_retry() {
 }
 
 # Ask the local vision model for a one-line caption about a photo.
-# Usage: generate_comment <jpg-path> <label-for-logs>
+# Usage: generate_comment <jpg-path> <label-for-logs> <prompt>
 # Sets GENERATED_COMMENT to the model's line (trimmed), or "" if disabled, the
 # model is unreachable, or it returns nothing. Never fails the caller — the
 # caption is a nice-to-have, so any problem just yields an empty comment.
+# The prompt is chosen by the caller (in the main shell) rather than here:
+# this function runs in a background subshell, and bash 3.2 reseeds $RANDOM
+# per-subshell from the PID, so picking it here would repeat the same prompt.
 GENERATED_COMMENT=""
 generate_comment() {
-	local img="$1" label="$2"
+	local img="$1" label="$2" prompt="$3"
 	GENERATED_COMMENT=""
 	[[ "$LLM_ENABLED" == "1" ]] || return 0
-
-	# Pick one prompt at random from the editable list.
-	local prompt="${LLM_PROMPTS[RANDOM % ${#LLM_PROMPTS[@]}]}"
 
 	# Build the request body in a temp file. The base64 image is large, so we
 	# keep it out of argv (jq --rawfile, curl -d @file) to avoid ARG_MAX limits.
@@ -200,7 +200,7 @@ if [[ -n "$CAPTION_TEST" ]]; then
 		exit 1
 	fi
 	log "caption test: $CAPTION_TEST  (model=$LLM_MODEL, url=$LLM_URL)"
-	generate_comment "$CAPTION_TEST" "test"
+	generate_comment "$CAPTION_TEST" "test" "${LLM_PROMPTS[RANDOM % ${#LLM_PROMPTS[@]}]}"
 	if [[ -n "$GENERATED_COMMENT" ]]; then
 		log "CAPTION: $GENERATED_COMMENT"
 		exit 0
@@ -285,23 +285,44 @@ process_one() {
 	mv -f "$staging" "$staged"
 	log "SEND $base -> $phone (staged $staged, $staged_size bytes)"
 
+	# Kick the caption off in the background now, before the image send, so the
+	# (slow) local model runs while Messages is busy delivering the photo instead
+	# of after it. The subshell reads the staged local copy and drops its line in
+	# a temp file we collect once the image is out. Still fully best-effort.
+	# Pick the prompt out here in the main shell — bash 3.2 reseeds $RANDOM
+	# per-subshell from the PID, so picking it inside the fork repeats the prompt.
+	local cap_file="$staged.caption" cap_pid=
+	if [[ "$LLM_ENABLED" == "1" ]]; then
+		local prompt="${LLM_PROMPTS[RANDOM % ${#LLM_PROMPTS[@]}]}"
+		( generate_comment "$staged" "$base caption" "$prompt"
+		  printf '%s' "$GENERATED_COMMENT" > "$cap_file" ) &
+		cap_pid=$!
+	fi
+
 	# Send the image and the texts as independent steps, each with its own retry
 	# loop, so a retry only re-sends whichever piece failed — a guest never gets a
 	# duplicate greeting just because the image attach hiccuped. The image goes
 	# first, then the greeting and AI caption follow; the sender's trailing delay
 	# spaces each send so Messages doesn't drop the next one.
 	if ! send_with_retry "$phone" file "$staged" "$base image"; then
-		# Leave the staged copy in place so it can be inspected after a failure.
+		# Reap the background caption job (if any) so we don't orphan its curl,
+		# then leave the staged copy in place so it can be inspected after a failure.
+		[[ -n "$cap_pid" ]] && wait "$cap_pid" 2>/dev/null
+		rm -f "$cap_file"
 		mv -f "$img" "$phone_file" "$OUTBOX/failed/" 2>/dev/null
 		log "FAIL $base: image send failed after $SEND_ATTEMPTS attempts: $LAST_SEND_ERR (staged copy kept at $staged)"
 		return
 	fi
 
-	# Ask the local model to comment on the photo, then send the greeting and that
-	# caption together as a single text. Generating the caption is best-effort: if
-	# the model is disabled, unreachable, or returns nothing, we just send the
-	# greeting on its own.
-	generate_comment "$staged" "$base caption"
+	# Collect the caption the background job produced (it ran during the image
+	# send). Best-effort: if disabled, unreachable, or it returned nothing, we
+	# just send the greeting on its own.
+	GENERATED_COMMENT=""
+	if [[ -n "$cap_pid" ]]; then
+		wait "$cap_pid" 2>/dev/null
+		GENERATED_COMMENT="$(cat "$cap_file" 2>/dev/null)"
+		rm -f "$cap_file"
+	fi
 	if [[ -n "$GENERATED_COMMENT" ]]; then
 		log "CAPTION $base: $GENERATED_COMMENT"
 	fi
