@@ -1,12 +1,14 @@
 //! Builds the final photo grid from the captured shots (1, 2, or 4 panels).
 //!
-//! An optional caption can be printed across the top border via the
-//! environment:
+//! Two optional, independent embellishments are configured via the environment:
 //!
-//! - `PHOTOBOOTH_BANNER_TEXT` — the text to render (unset/blank ⇒ no caption).
-//! - `PHOTOBOOTH_BANNER_FONT_SIZE` — pixel size (default `48`).
-//! - `PHOTOBOOTH_BANNER_FONT` — path to a `.ttf`/`.otf` font file (defaults to
-//!   the bundled Tangerine font).
+//! - `PHOTOBOOTH_BANNER_IMAGE` — path to a graphic overlaid on the bottom-left
+//!   of the collage (unset ⇒ no banner graphic — the default).
+//! - A caption printed across the top border:
+//!   - `PHOTOBOOTH_BANNER_TEXT` — the text to render (unset/blank ⇒ no caption).
+//!   - `PHOTOBOOTH_BANNER_FONT_SIZE` — pixel size (default `48`).
+//!   - `PHOTOBOOTH_BANNER_FONT` — path to a `.ttf`/`.otf` font file (defaults to
+//!     the bundled Tangerine font).
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,10 +26,6 @@ const OUTER_BORDER: u32 = 100;
 const BANNER_BOX: u32 = 400;
 /// Canvas background colour (the "paper" behind the photos).
 const BG: Rgba<u8> = Rgba([250, 250, 250, 255]);
-
-/// Banner overlaid onto the bottom-left of the finished grid, embedded at build
-/// time so it travels with the binary regardless of the working directory.
-const BANNER_PNG: &[u8] = include_bytes!("../assets/banner.png");
 
 /// Default banner-text size when `PHOTOBOOTH_BANNER_FONT_SIZE` is unset.
 const DEFAULT_FONT_SIZE: f32 = 80.0;
@@ -98,21 +96,28 @@ pub fn render_template(count: usize) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Composite the embedded banner onto the bottom-left corner of the canvas,
-/// flush to the edge so it sits over the outer white border.
+/// Composite the configured banner graphic onto the bottom-left corner of the
+/// canvas, flush to the edge so it sits over the outer white border. No-op when
+/// `PHOTOBOOTH_BANNER_IMAGE` is unset (the default — no banner); on a load
+/// failure it logs and leaves the image untouched.
 fn overlay_banner(canvas: &mut RgbaImage) {
-    let banner = match image::load_from_memory(BANNER_PNG) {
+    let Some(path) = std::env::var("PHOTOBOOTH_BANNER_IMAGE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return;
+    };
+    let banner = match image::open(&path) {
         Ok(img) => img
             .resize(BANNER_BOX, BANNER_BOX, imageops::FilterType::Triangle)
             .into_rgba8(),
         Err(e) => {
-            eprintln!("skip banner overlay: {e}");
+            eprintln!("skip banner overlay: read {path}: {e}");
             return;
         }
     };
-    let x = 0;
     let y = canvas.height().saturating_sub(banner.height());
-    imageops::overlay(canvas, &banner, i64::from(x), i64::from(y));
+    imageops::overlay(canvas, &banner, 0, i64::from(y));
 }
 
 /// Optional caption rendered in black across the top outer border. Configured
@@ -243,14 +248,24 @@ fn blend_black(px: &mut Rgba<u8>, coverage: f32) {
     px[2] = (px[2] as f32 * inv) as u8;
 }
 
-/// Create a fresh timestamped session directory, `./captures/photobooth-<ts>/`,
-/// where this session's individual shots and composite are saved.
+/// Root directory that session folders live under, both for saving and for the
+/// web gallery. `PHOTOBOOTH_CAPTURES_DIR` (config `captures_dir`), defaulting to
+/// `./captures`.
+pub fn captures_root() -> PathBuf {
+    std::env::var_os("PHOTOBOOTH_CAPTURES_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("captures"))
+}
+
+/// Create a fresh timestamped session directory,
+/// `<captures_root>/photobooth-<ts>/`, where this session's individual shots and
+/// composite are saved.
 pub fn new_session_dir() -> Result<PathBuf, String> {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let dir = PathBuf::from("captures").join(format!("photobooth-{ts}"));
+    let dir = captures_root().join(format!("photobooth-{ts}"));
     std::fs::create_dir_all(&dir).map_err(|e| format!("create session dir: {e}"))?;
     Ok(dir)
 }

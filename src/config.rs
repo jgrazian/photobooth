@@ -10,27 +10,24 @@
 //!
 //!   real environment variable  >  config file value  >  built-in default
 //!
-//! Discovery: `photobooth.yaml` in the current directory, or in the directory
-//! passed via `--config-dir <DIR>`. A missing file is not an error (env-only
-//! launches keep working); a malformed file is, so typos surface loudly.
+//! Discovery: the file passed via `--config <FILE>`, or `photobooth.yaml` in the
+//! current directory. A missing default file is not an error (env-only launches
+//! keep working); a file named explicitly that doesn't exist is flagged, and a
+//! malformed file is always reported so typos surface loudly.
 //!
 //! Example `photobooth.yaml`:
 //!
 //! ```yaml
-//! send_mode: sms          # or "email"
+//! public_url: https://booth.example.com   # your Cloudflare tunnel hostname
+//! http_port: 8080
+//! captures_dir: /srv/photobooth/captures  # where sessions are saved + served
 //! fullscreen: true
 //! debug: false
-//! outbox: /srv/photobooth/outbox
 //! banner:
+//!   image: /path/to/banner.png            # graphic overlaid on the collage
 //!   text: "Joey's Wedding"
 //!   font_size: 48
 //!   font: /path/to/font.ttf
-//! email:
-//!   smtp_host: smtp.gmail.com
-//!   smtp_user: you@gmail.com
-//!   smtp_pass: app_password
-//!   from_addr: "Photobooth <you@gmail.com>"
-//!   smtp_port: 587
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -45,22 +42,28 @@ const CONFIG_FILENAME: &str = "photobooth.yaml";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
-    /// `PHOTOBOOTH_SEND_MODE` — `sms` (default) or `email`.
-    send_mode: Option<String>,
+    /// `PHOTOBOOTH_PUBLIC_URL` — base URL the QR codes point at (your Cloudflare
+    /// tunnel hostname, e.g. `https://booth.example.com`).
+    public_url: Option<String>,
+    /// `PHOTOBOOTH_HTTP_PORT` — port the gallery web server listens on.
+    http_port: Option<u16>,
+    /// `PHOTOBOOTH_CAPTURES_DIR` — directory sessions are saved to and served
+    /// from (defaults to `./captures`).
+    captures_dir: Option<String>,
     /// `PHOTOBOOTH_FULLSCREEN` — start in fullscreen.
     fullscreen: Option<bool>,
     /// `PHOTOBOOTH_DEBUG` — dump the camera config tree at startup.
     debug: Option<bool>,
-    /// `PHOTOBOOTH_OUTBOX` — outbox folder for SMS/iMessage mode.
-    outbox: Option<String>,
     banner: Option<BannerConfig>,
-    email: Option<EmailConfig>,
 }
 
 /// Composite caption — maps to the `PHOTOBOOTH_BANNER_*` vars.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BannerConfig {
+    /// `PHOTOBOOTH_BANNER_IMAGE` — path to a graphic overlaid on the bottom-left
+    /// of the collage. Omitted ⇒ no banner graphic.
+    image: Option<String>,
     /// `PHOTOBOOTH_BANNER_TEXT`.
     text: Option<String>,
     /// `PHOTOBOOTH_BANNER_FONT_SIZE`.
@@ -69,37 +72,27 @@ struct BannerConfig {
     font: Option<String>,
 }
 
-/// SMTP settings — map to the email vars (`SMTP_*` / `FROM_ADDR`).
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EmailConfig {
-    smtp_host: Option<String>,
-    smtp_user: Option<String>,
-    smtp_pass: Option<String>,
-    from_addr: Option<String>,
-    smtp_port: Option<u16>,
-}
-
 /// Load the config file (if any) and seed the environment from it.
 ///
-/// `config_dir` is the `--config-dir` override, if the user passed one;
-/// otherwise we look in the current directory. Call this **first thing in
-/// `main`**, before any threads are spawned — it mutates the process
-/// environment, which is only sound while single-threaded.
+/// `config_path` is the `--config <FILE>` override, if the user passed one;
+/// otherwise we look for `photobooth.yaml` in the current directory. Call this
+/// **first thing in `main`**, before any threads are spawned — it mutates the
+/// process environment, which is only sound while single-threaded.
 ///
 /// Returns the path that was loaded, or `None` when no file was found.
-pub fn load(config_dir: Option<&Path>) -> Option<PathBuf> {
-    let path = config_dir
-        .map(|d| d.join(CONFIG_FILENAME))
-        .unwrap_or_else(|| PathBuf::from(CONFIG_FILENAME));
+pub fn load(config_path: Option<&Path>) -> Option<PathBuf> {
+    let (path, explicit) = match config_path {
+        Some(p) => (p.to_path_buf(), true),
+        None => (PathBuf::from(CONFIG_FILENAME), false),
+    };
 
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // If the user explicitly named a directory, a missing file there is
-            // worth flagging; the default-location miss is silent (env-only).
-            if config_dir.is_some() {
-                eprintln!("[config] no {} in {}", CONFIG_FILENAME, path.display());
+            // A file the user named explicitly should exist, so flag the miss;
+            // the default-location miss is silent (env-only launches are fine).
+            if explicit {
+                eprintln!("[config] no config file at {}", path.display());
             }
             return None;
         }
@@ -124,31 +117,25 @@ pub fn load(config_dir: Option<&Path>) -> Option<PathBuf> {
 /// Seed each present config value into its env var, without clobbering vars the
 /// user already set on the command line.
 fn apply(cfg: &FileConfig) {
-    set("PHOTOBOOTH_SEND_MODE", cfg.send_mode.as_deref());
+    set("PHOTOBOOTH_PUBLIC_URL", cfg.public_url.as_deref());
+    set(
+        "PHOTOBOOTH_HTTP_PORT",
+        cfg.http_port.map(|p| p.to_string()).as_deref(),
+    );
+    set("PHOTOBOOTH_CAPTURES_DIR", cfg.captures_dir.as_deref());
     // Presence-based flags: set to "1" when true, leave unset when false/absent
     // (that's how `main.rs` / `camera.rs` interpret them).
     set("PHOTOBOOTH_FULLSCREEN", flag(cfg.fullscreen));
     set("PHOTOBOOTH_DEBUG", flag(cfg.debug));
-    set("PHOTOBOOTH_OUTBOX", cfg.outbox.as_deref());
 
     if let Some(b) = &cfg.banner {
+        set("PHOTOBOOTH_BANNER_IMAGE", b.image.as_deref());
         set("PHOTOBOOTH_BANNER_TEXT", b.text.as_deref());
         set(
             "PHOTOBOOTH_BANNER_FONT_SIZE",
             b.font_size.map(|s| s.to_string()).as_deref(),
         );
         set("PHOTOBOOTH_BANNER_FONT", b.font.as_deref());
-    }
-
-    if let Some(m) = &cfg.email {
-        set("SMTP_HOST", m.smtp_host.as_deref());
-        set("SMTP_USER", m.smtp_user.as_deref());
-        set("SMTP_PASS", m.smtp_pass.as_deref());
-        set("FROM_ADDR", m.from_addr.as_deref());
-        set(
-            "SMTP_PORT",
-            m.smtp_port.map(|p| p.to_string()).as_deref(),
-        );
     }
 }
 

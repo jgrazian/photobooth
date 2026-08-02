@@ -5,13 +5,21 @@ edition = "2024"
 
 [dependencies]
 ab_glyph = "0.2.31"
+clap = { version = "4", features = ["derive"] }
 eframe = "0.34.3"
 egui = "0.34.3"
 gphoto2 = "3.4.1"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif"] }
-lettre = { version = "0.11.22", default-features = false, features = ["smtp-transport", "builder", "pool", "rustls-tls", "hostname"] }
 serde = { version = "1", features = ["derive"] }
 yaml_serde = "0.10"
+
+# Embedded web server for QR-code photo distribution: the booth serves a mobile
+# gallery of the party's collages (see server.rs). Blocking/thread-based, so it
+# fits the app's existing worker-thread model with no async runtime.
+tiny_http = "0.12"
+# QR-code generation for the finished screen (URL -> module matrix, rendered to
+# an egui texture in qr.rs). Only the core encoder is needed.
+qrcode = { version = "0.14", default-features = false }
 
 # Webcam fallback for testing without a DSLR (see camera.rs). macOS-only — it
 # uses AVFoundation; the booth itself runs the gphoto2 DSLR path.

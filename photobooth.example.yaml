@@ -1,5 +1,6 @@
-# Example photobooth config. Copy to `photobooth.yaml` (in the working
-# directory, or a directory you point at with `--config-dir <DIR>`) and edit.
+# Example photobooth config. Copy to `photobooth.yaml` (loaded automatically from
+# the working directory, or point at any file with `--config <FILE>` / `-c`) and
+# edit.
 #
 # This is an alternative to the launch-time environment variables — every key
 # below maps to one. A real environment variable always wins over the file, so
@@ -7,9 +8,24 @@
 # Omit any key to fall back to its built-in default; delete the sections you
 # don't use.
 
-# How the finished photo is delivered: "sms" (default; drop into the outbox for
-# the Mac iMessage watcher) or "email" (send over SMTP — see the email section).
-send_mode: sms
+# Finished photos are delivered by QR code: when a session completes, the booth
+# shows a QR that opens a mobile web page where guests download their collage and
+# individual shots and browse everything made at the party. The booth serves that
+# page itself (see server.rs); expose it to the internet with a Cloudflare tunnel
+# pointed at `http_port`.
+
+# Base URL the QR codes point at — this MUST match your Cloudflare tunnel
+# hostname, or the codes won't resolve on guests' phones. If omitted, the QR
+# falls back to http://localhost:<http_port> (only useful for local testing).
+public_url: https://booth.example.com
+
+# Port the gallery web server listens on (point the tunnel here). Default 8080.
+http_port: 8080
+
+# Directory sessions are saved to and served from. Default ./captures. Point this
+# at a roomier/dedicated disk for a real event; clear it between parties so old
+# photos don't show up in the gallery.
+captures_dir: ./captures
 
 # Start in fullscreen (kiosk/event use). F11 still toggles at runtime.
 fullscreen: true
@@ -17,20 +33,9 @@ fullscreen: true
 # Print the camera's full gPhoto2 config tree at startup.
 debug: false
 
-# Outbox folder for sms mode (defaults to ./captures/outbox). Point this at the
-# shared/Samba folder in production.
-outbox: /srv/photobooth/outbox
-
-# Optional caption across the bottom border of the composite.
+# Optional banner overlays on the composite. Both parts are off by default.
 banner:
-  text: "Joey's Wedding"     # blank/omitted ⇒ no caption
-  font_size: 48              # pixel size
-  # font: /path/to/font.ttf  # defaults to the bundled Tangerine-Regular.ttf
-
-# Only needed when send_mode is "email".
-email:
-  smtp_host: smtp.gmail.com
-  smtp_user: you@gmail.com
-  smtp_pass: app_password          # Gmail requires an App Password
-  from_addr: "Photobooth <you@gmail.com>"
-  smtp_port: 587                   # 587 = STARTTLS (default), 465 = implicit TLS
+  # image: /path/to/banner.png # graphic overlaid bottom-left (omitted ⇒ none)
+  text: "Joey's Wedding"       # caption across the top border (blank/omitted ⇒ none)
+  font_size: 48                # pixel size
+  # font: /path/to/font.ttf    # defaults to the bundled Tangerine-Regular.ttf

@@ -44,8 +44,6 @@ const MAX_DISPLAY_SIDE: u32 = 1600;
 pub enum Cmd {
     /// Begin a photobooth session with the given shot count and timer.
     Start(SessionConfig),
-    /// Resume idle live preview (e.g. after a finished set was sent).
-    Preview,
     /// Shut the worker down (sent on app exit).
     Quit,
 }
@@ -130,11 +128,6 @@ fn run(ctx: EguiContext, cmd_rx: Receiver<Cmd>, tx: Sender<Event>) {
             Ok(Cmd::Start(cfg)) => {
                 run_session(&ctx, source.as_mut(), &tx, cfg);
                 streaming = false;
-            }
-            Ok(Cmd::Preview) => {
-                streaming = true;
-                let _ = tx.send(Event::Status(Status::Idle));
-                ctx.request_repaint();
             }
             Ok(Cmd::Quit) | Err(TryRecvError::Disconnected) => return,
             Err(TryRecvError::Empty) => {}

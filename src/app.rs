@@ -2,8 +2,8 @@
 //! events into on-screen state. All blocking camera work lives in `camera.rs`.
 
 use std::path::Path;
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread::{self, JoinHandle};
+use std::sync::mpsc::{Receiver, Sender};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use eframe::CreationContext;
@@ -13,30 +13,8 @@ use egui::{
 };
 
 use crate::camera::{self, Cmd, Event, SessionConfig, Status};
-use crate::email;
-use crate::outbox;
-
-/// How the finished photo is delivered to the guest.
-///
-/// Default is [`SendMode::Sms`] (drop into the outbox for the Mac iMessage
-/// watcher); the original email path is kept available behind the
-/// `PHOTOBOOTH_SEND_MODE=email` flag.
-#[derive(Clone, Copy, PartialEq)]
-enum SendMode {
-    /// Collect a phone number; queue the photo into the outbox folder.
-    Sms,
-    /// Collect an email address; send the photo over SMTP.
-    Email,
-}
-
-impl SendMode {
-    fn from_env() -> Self {
-        match std::env::var("PHOTOBOOTH_SEND_MODE").ok().as_deref() {
-            Some(v) if v.eq_ignore_ascii_case("email") => SendMode::Email,
-            _ => SendMode::Sms,
-        }
-    }
-}
+use crate::qr;
+use crate::server;
 
 /// What the UI is currently showing. Mirrors [`camera::Status`] but adds the
 /// connection lifecycle states the UI owns.
@@ -49,16 +27,6 @@ enum Phase {
     Compositing,
     Finished,
     Error,
-}
-
-/// State of the recipient-entry overlay (shown on top of the finished screen).
-enum SendState {
-    /// Typing a phone number / address on the on-screen keyboard.
-    Editing,
-    /// The photo is being delivered in the background (queued or emailed).
-    Sending,
-    /// Send failed; the message is shown and the keyboard stays up for a retry.
-    Failed(String),
 }
 
 pub struct PhotoboothApp {
@@ -80,14 +48,12 @@ pub struct PhotoboothApp {
     /// `true` while the full-screen settings picker is up.
     show_config: bool,
 
-    /// How the finished photo is delivered (phone/iMessage vs. email).
-    send_mode: SendMode,
-    /// `Some` while the recipient-entry overlay is up.
-    send_state: Option<SendState>,
-    /// Phone number or email address being typed on the on-screen keyboard.
-    recipient_input: String,
-    /// Result channel for an in-flight background send.
-    pending_send: Option<Receiver<Result<(), String>>>,
+    /// URL guests scan to download the finished set (`<public_url>/s/<id>`).
+    /// `Some` once a composite is saved.
+    download_url: Option<String>,
+    /// QR-code texture encoding [`Self::download_url`], shown on the finished
+    /// screen.
+    qr: Option<TextureHandle>,
 
     live: Option<TextureHandle>,
     last_captured: Option<TextureHandle>,
@@ -113,10 +79,8 @@ impl PhotoboothApp {
             toast: None,
             config,
             show_config: false,
-            send_mode: SendMode::from_env(),
-            send_state: None,
-            recipient_input: String::new(),
-            pending_send: None,
+            download_url: None,
+            qr: None,
             live: None,
             last_captured: None,
             composite: None,
@@ -152,66 +116,32 @@ impl PhotoboothApp {
         self.composite = None;
         self.last_captured = None;
         self.saved_path = None;
+        self.download_url = None;
+        self.qr = None;
         self.toast = None;
         self.thumbs = vec![None; self.config.shots];
         self.phase = Phase::Countdown { shot: 0, remaining: self.config.countdown_secs as u32 };
         let _ = self.cmd_tx.send(Cmd::Start(self.config));
     }
 
-    /// Open the on-screen keyboard to collect a phone number (or email).
-    fn open_send_entry(&mut self) {
-        self.recipient_input.clear();
-        self.send_state = Some(SendState::Editing);
-    }
-
-    /// Close the recipient overlay without sending.
-    fn cancel_send_entry(&mut self) {
-        self.send_state = None;
-        self.recipient_input.clear();
-    }
-
-    /// Kick off the background delivery of the current composite: queue it into
-    /// the outbox (SMS mode) or send it over SMTP (email mode).
-    fn start_send(&mut self) {
-        let Some(path) = self.saved_path.clone() else {
-            self.send_state = Some(SendState::Failed("No saved photo to send".into()));
+    /// Build the guest download URL and QR code for a freshly-saved composite.
+    /// The session id is the composite's parent directory name
+    /// (`captures/photobooth-<ts>/composite.jpg` → `photobooth-<ts>`).
+    fn build_qr(&mut self, saved_path: &str) {
+        let Some(id) = Path::new(saved_path)
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+        else {
             return;
         };
-        let to = self.recipient_input.trim().to_string();
-        let mode = self.send_mode;
-        let ctx = self.egui_ctx.clone();
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let result = match mode {
-                SendMode::Sms => outbox::queue(&to, Path::new(&path)),
-                SendMode::Email => email::send_photo(&to, Path::new(&path)),
-            };
-            let _ = tx.send(result);
-            ctx.request_repaint();
-        });
-        self.pending_send = Some(rx);
-        self.send_state = Some(SendState::Sending);
-    }
-
-    /// Check for a completed background send and react to the result.
-    fn poll_send(&mut self) {
-        let Some(rx) = &self.pending_send else { return };
-        let Ok(result) = rx.try_recv() else { return };
-        self.pending_send = None;
-        match result {
-            Ok(()) => {
-                // Reset back to the live "Take Photo" screen for the next guest.
-                self.send_state = None;
-                self.recipient_input.clear();
-                self.composite = None;
-                self.last_captured = None;
-                self.saved_path = None;
-                self.thumbs = vec![None; self.config.shots];
-                self.toast = Some("Photo sent ✔".to_string());
-                self.phase = Phase::Ready;
-                let _ = self.cmd_tx.send(Cmd::Preview);
+        let url = format!("{}/s/{id}", base_url());
+        match qr::image(&url) {
+            Ok(image) => {
+                self.qr = Some(self.egui_ctx.load_texture("qr", image, TextureOptions::NEAREST));
+                self.download_url = Some(url);
             }
-            Err(e) => self.send_state = Some(SendState::Failed(e)),
+            Err(e) => eprintln!("[qr] {e}"),
         }
     }
 
@@ -240,6 +170,9 @@ impl PhotoboothApp {
                 }
                 Event::Composite { image, saved } => {
                     upload(&self.egui_ctx, &mut self.composite, "composite", image);
+                    if let Some(path) = &saved {
+                        self.build_qr(path);
+                    }
                     self.saved_path = saved;
                 }
                 Event::Status(status) => self.phase = phase_from(status),
@@ -256,8 +189,6 @@ impl PhotoboothApp {
 const BAR_H: f32 = 132.0;
 /// "Take Photo" button colour.
 const GREEN: Color32 = Color32::from_rgb(0, 150, 90);
-/// "Send Photo" button colour.
-const BLUE: Color32 = Color32::from_rgb(0, 120, 210);
 
 impl eframe::App for PhotoboothApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -269,25 +200,15 @@ impl eframe::App for PhotoboothApp {
         }
 
         self.pump_events();
-        self.poll_send();
 
-        // Keep spinners/animations alive while we're waiting on the camera or a send.
-        if self.pending_send.is_some()
-            || matches!(self.phase, Phase::Connecting | Phase::Compositing | Phase::Capturing { .. })
-        {
+        // Keep spinners/animations alive while we're waiting on the camera.
+        if matches!(self.phase, Phase::Connecting | Phase::Compositing | Phase::Capturing { .. }) {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
 
         let full = ui.max_rect();
 
-        // The recipient-entry overlay takes over the whole window when active.
-        if self.send_state.is_some() {
-            ui.painter().rect_filled(full, 0.0, Color32::from_rgb(16, 16, 20));
-            self.draw_send_screen(ui, full);
-            return;
-        }
-
-        // The settings picker likewise takes over the whole window.
+        // The settings picker takes over the whole window.
         if self.show_config {
             ui.painter().rect_filled(full, 0.0, Color32::from_rgb(16, 16, 20));
             self.draw_config_screen(ui, full);
@@ -365,7 +286,7 @@ impl PhotoboothApp {
                 corner_check(ui, rect);
             }
             Phase::Compositing => center_message(ui, rect, "Creating your photo…", Color32::WHITE),
-            Phase::Finished => {}
+            Phase::Finished => self.draw_qr_panel(ui, rect),
         }
 
         // Thumbnail strip of shots taken so far (during an active session).
@@ -400,26 +321,15 @@ impl PhotoboothApp {
         // (or after a finished set); it's greyed out while connecting or mid-run.
         let finished = matches!(self.phase, Phase::Finished);
         let can_take = matches!(self.phase, Phase::Ready) || finished;
-        let show_send = finished && self.composite.is_some();
 
         let take_w = 300.0;
-        let send_w = 300.0;
-        let gap = 28.0;
-        let total_w = if show_send { take_w + gap + send_w } else { take_w };
-        let mut x = bar.center().x - total_w / 2.0;
-
         let take_label = if finished { "Take New Photo" } else { "Take Photo" };
-        let take_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(take_w, btn_h));
+        let take_rect = Rect::from_min_size(
+            Pos2::new(bar.center().x - take_w / 2.0, y),
+            Vec2::new(take_w, btn_h),
+        );
         if place_button(ui, take_rect, take_label, GREEN, can_take) {
             self.begin_session();
-        }
-        x += take_w + gap;
-
-        if show_send {
-            let send_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(send_w, btn_h));
-            if place_button(ui, send_rect, "Send Photo", BLUE, true) {
-                self.open_send_entry();
-            }
         }
 
         // Caption above the buttons: a transient toast, else the saved path.
@@ -461,160 +371,61 @@ impl PhotoboothApp {
         );
     }
 
-    /// Full-screen recipient-entry overlay: the typed phone number / email,
-    /// an on-screen keypad (numeric in SMS mode, QWERTY in email mode), and
-    /// Send / Cancel. Shown on top of the finished composite.
-    fn draw_send_screen(&mut self, ui: &mut egui::Ui, full: Rect) {
-        let sms = self.send_mode == SendMode::Sms;
-        let cx = full.center().x;
-        let w = full.width();
-        let h = full.height();
+    /// QR-code card overlaid on the finished composite (bottom-right corner):
+    /// a "scan me" prompt, the QR image, and the URL as a fallback. Guests scan
+    /// it to reach their download page served by `server.rs`.
+    fn draw_qr_panel(&self, ui: &mut egui::Ui, image_rect: Rect) {
+        let Some(qr) = &self.qr else { return };
 
-        // Title.
-        let title = if sms {
-            "Enter your phone number to get your photo"
-        } else {
-            "Enter your email to get your photo"
-        };
-        let title_size = (h * 0.045).clamp(18.0, 34.0);
-        let title_y = full.min.y + h * 0.025;
+        let pad = 18.0;
+        let title_h = 24.0;
+        let url_h = 18.0;
+        let card_w = (image_rect.width() * 0.34).clamp(220.0, 360.0);
+        let qr_side = card_w - pad * 2.0;
+        let card_h = pad + title_h + 10.0 + qr_side + 8.0 + url_h + pad;
+        let margin = 24.0;
+        let card = Rect::from_min_size(
+            Pos2::new(
+                image_rect.max.x - margin - card_w,
+                image_rect.max.y - margin - card_h,
+            ),
+            Vec2::new(card_w, card_h),
+        );
+
+        ui.painter()
+            .rect_filled(card, 16.0, Color32::from_rgba_unmultiplied(20, 20, 26, 235));
+        ui.painter().rect_stroke(
+            card,
+            16.0,
+            Stroke::new(1.0, Color32::from_white_alpha(30)),
+            egui::StrokeKind::Inside,
+        );
+
         ui.painter().text(
-            Pos2::new(cx, title_y),
+            Pos2::new(card.center().x, card.min.y + pad),
             Align2::CENTER_TOP,
-            title,
-            FontId::proportional(title_size),
+            "Scan to get your photos",
+            FontId::proportional(18.0),
             Color32::WHITE,
         );
 
-        // Typed value display box — deliberately compact (narrower and shorter
-        // than the keyboard) so the keypad has room on short screens.
-        let box_w = (w * 0.55).clamp(340.0, 560.0);
-        let box_h = (h * 0.085).clamp(38.0, 60.0);
-        let box_cy = title_y + title_size + box_h * 0.5 + 6.0;
-        let box_rect = Rect::from_center_size(Pos2::new(cx, box_cy), Vec2::new(box_w, box_h));
-        ui.painter().rect_filled(box_rect, 10.0, Color32::from_rgb(32, 32, 40));
-        ui.painter().rect_stroke(
-            box_rect,
-            10.0,
-            Stroke::new(2.0, Color32::from_white_alpha(50)),
-            egui::StrokeKind::Inside,
+        let qr_rect = Rect::from_min_size(
+            Pos2::new(card.center().x - qr_side / 2.0, card.min.y + pad + title_h + 10.0),
+            Vec2::splat(qr_side),
         );
-        let placeholder = if sms { "+1 555 123 4567" } else { "you@example.com" };
-        let (shown, color) = if self.recipient_input.is_empty() {
-            (placeholder.to_string(), Color32::from_gray(110))
-        } else {
-            (self.recipient_input.clone(), Color32::WHITE)
-        };
-        ui.painter().text(
-            box_rect.left_center() + Vec2::new(16.0, 0.0),
-            Align2::LEFT_CENTER,
-            shown,
-            FontId::monospace((box_h * 0.5).clamp(18.0, 28.0)),
-            color,
-        );
+        // Small white margin behind the code so the quiet zone reads on the dark card.
+        ui.painter().rect_filled(qr_rect.expand(6.0), 6.0, Color32::WHITE);
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        ui.painter().image(qr.id(), qr_rect, uv, Color32::WHITE);
 
-        // While sending, replace the keyboard with a status line.
-        if matches!(self.send_state, Some(SendState::Sending)) {
+        if let Some(url) = &self.download_url {
             ui.painter().text(
-                full.center(),
-                Align2::CENTER_CENTER,
-                "Sending…",
-                FontId::proportional((h * 0.06).clamp(26.0, 42.0)),
-                Color32::WHITE,
+                Pos2::new(card.center().x, card.max.y - pad),
+                Align2::CENTER_BOTTOM,
+                url,
+                FontId::proportional(12.0),
+                Color32::from_gray(160),
             );
-            return;
-        }
-
-        // Reserve the bottom band for Send / Cancel before laying out the keys.
-        let btn_h = (h * 0.11).clamp(44.0, 80.0);
-        let btn_y = full.max.y - btn_h - h * 0.025;
-        let btn_w = (w * 0.3).clamp(170.0, 300.0);
-        let btn_gap = (w * 0.04).clamp(16.0, 40.0);
-
-        // Failure message sits just under the display box.
-        if let Some(SendState::Failed(msg)) = &self.send_state {
-            ui.painter().text(
-                Pos2::new(cx, box_rect.bottom() + 4.0),
-                Align2::CENTER_TOP,
-                format!("Couldn't send: {msg}"),
-                FontId::proportional((h * 0.028).clamp(12.0, 18.0)),
-                Color32::from_rgb(240, 130, 130),
-            );
-        }
-
-        // On-screen keyboard: a phone keypad in SMS mode, a QWERTY layout for
-        // email. Keys are sized to fit the band between the box and the buttons
-        // (height) and the window width — so the whole picker fits any screen.
-        const PHONE_ROWS: [&[&str]; 4] = [
-            &["1", "2", "3"],
-            &["4", "5", "6"],
-            &["7", "8", "9"],
-            &["+", "0", "Del"],
-        ];
-        const EMAIL_ROWS: [&[&str]; 5] = [
-            &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
-            &["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
-            &["a", "s", "d", "f", "g", "h", "j", "k", "l"],
-            &["z", "x", "c", "v", "b", "n", "m"],
-            &["@", ".", "_", "-", ".com", "Del"],
-        ];
-        let rows: &[&[&str]] = if sms { &PHONE_ROWS } else { &EMAIL_ROWS };
-        let nrows = rows.len() as f32;
-        let max_cols = rows.iter().map(|r| r.len()).max().unwrap_or(1) as f32;
-
-        let gap = (w * 0.008).clamp(6.0, 16.0);
-        let kb_top = box_rect.bottom() + (h * 0.04).max(18.0);
-        let kb_bottom = btn_y - h * 0.02;
-        let band_h = (kb_bottom - kb_top).max(0.0);
-        let band_w = w * 0.96;
-
-        // Fit keys within both the band height and the available width; cap the
-        // width so the few keypad keys don't balloon on a wide screen.
-        let kh = ((band_h - gap * (nrows - 1.0)) / nrows).clamp(26.0, 88.0);
-        let kw_fit = (band_w - gap * (max_cols - 1.0)) / max_cols;
-        let kw = if sms { kw_fit.min(150.0) } else { kw_fit.min(110.0) };
-
-        // Vertically centre the key block within its band.
-        let block_h = kh * nrows + gap * (nrows - 1.0);
-        let y0 = kb_top + (band_h - block_h).max(0.0) * 0.5;
-
-        let mut typed: Option<&str> = None;
-        for (i, row) in rows.iter().enumerate() {
-            let y = y0 + i as f32 * (kh + gap);
-            let total = row.len() as f32 * kw + (row.len() as f32 - 1.0) * gap;
-            let mut x = cx - total / 2.0;
-            for &key in row.iter() {
-                let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(kw, kh));
-                if place_key(ui, r, key) {
-                    typed = Some(key);
-                }
-                x += kw + gap;
-            }
-        }
-        if let Some(key) = typed {
-            match key {
-                "Del" => {
-                    self.recipient_input.pop();
-                }
-                other => self.recipient_input.push_str(other),
-            }
-        }
-
-        // Send / Cancel.
-        let mut bx = cx - (btn_w * 2.0 + btn_gap) / 2.0;
-        let cancel_rect = Rect::from_min_size(Pos2::new(bx, btn_y), Vec2::new(btn_w, btn_h));
-        if place_button(ui, cancel_rect, "Cancel", Color32::from_rgb(90, 90, 100), true) {
-            self.cancel_send_entry();
-        }
-        bx += btn_w + btn_gap;
-        let send_rect = Rect::from_min_size(Pos2::new(bx, btn_y), Vec2::new(btn_w, btn_h));
-        let valid = if sms {
-            valid_phone(&self.recipient_input)
-        } else {
-            valid_email(&self.recipient_input)
-        };
-        if place_button(ui, send_rect, "Send", GREEN, valid) {
-            self.start_send();
         }
     }
 
@@ -846,64 +657,14 @@ fn place_button(ui: &mut egui::Ui, rect: Rect, label: &str, fill: Color32, enabl
         .inner
 }
 
-/// Place a single keyboard key filling `rect`. Returns whether it was tapped.
-fn place_key(ui: &mut egui::Ui, rect: Rect, label: &str) -> bool {
-    // Scale the glyph to the key; multi-char labels (".com", "Del") get a
-    // smaller size so they don't overflow narrow keys.
-    let factor = if label.chars().count() > 1 { 0.30 } else { 0.42 };
-    let size = (rect.height() * factor).clamp(14.0, 34.0);
-    let key = egui::Button::new(egui::RichText::new(label).size(size).color(Color32::WHITE))
-        .fill(Color32::from_rgb(48, 48, 58))
-        .corner_radius(10.0)
-        .min_size(rect.size());
-    ui.put(rect, key).clicked()
-}
-
-/// Minimal phone sanity check: only digits and common separators, with at
-/// least 10 digits (a full US-style number). A leading `+` is allowed for
-/// country codes.
-fn valid_phone(s: &str) -> bool {
-    let s = s.trim();
-    if s.is_empty() {
-        return false;
-    }
-    let digits = s.chars().filter(char::is_ascii_digit).count();
-    let well_formed = s
-        .chars()
-        .enumerate()
-        .all(|(i, c)| c.is_ascii_digit() || matches!(c, ' ' | '-' | '(' | ')') || (c == '+' && i == 0));
-    well_formed && digits >= 10
-}
-
-/// Minimal email sanity check: `local@domain` with a dot in the domain.
-fn valid_email(s: &str) -> bool {
-    let s = s.trim();
-    match s.split_once('@') {
-        Some((local, domain)) => {
-            !local.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.')
-        }
-        None => false,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{valid_email, valid_phone};
-
-    #[test]
-    fn phone_needs_ten_digits() {
-        assert!(valid_phone("5551234567"));
-        assert!(valid_phone("+1 (555) 123-4567"));
-        assert!(!valid_phone("12345"));
-        assert!(!valid_phone(""));
-        assert!(!valid_phone("555-CALL-NOW")); // letters not allowed
-        assert!(!valid_phone("1+5551234567")); // '+' only valid as a leading char
-    }
-
-    #[test]
-    fn email_still_validates() {
-        assert!(valid_email("a@b.com"));
-        assert!(!valid_email("nope"));
+/// Base URL the QR codes are built from: `PHOTOBOOTH_PUBLIC_URL` (your
+/// Cloudflare tunnel hostname), with any trailing slash trimmed. Falls back to
+/// `http://localhost:<port>` when unset — handy for local testing, but guests'
+/// phones need the real tunnel URL set in config.
+fn base_url() -> String {
+    match std::env::var("PHOTOBOOTH_PUBLIC_URL") {
+        Ok(url) if !url.trim().is_empty() => url.trim().trim_end_matches('/').to_string(),
+        _ => format!("http://localhost:{}", server::http_port()),
     }
 }
 
