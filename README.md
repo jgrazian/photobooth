@@ -187,6 +187,15 @@ FROM_ADDR="Photobooth <you@gmail.com>" cargo run --release
 Set `PHOTOBOOTH_DEBUG=1` to print the camera's full gPhoto2 config tree at
 startup (useful for finding capture/autofocus key names on a given body).
 
+### Webcam fallback (testing)
+
+If no DSLR is detected at startup, the app falls back to the Mac's built-in
+webcam (via AVFoundation) so you can exercise the full flow — preview,
+countdown, capture, composite, send — without a camera attached. macOS will
+prompt once for camera access; grant it to the terminal you launched from. Set
+`PHOTOBOOTH_WEBCAM=1` to skip the DSLR probe and use the webcam directly. The
+fallback is macOS-only and intended for development, not the real booth.
+
 ## Composite layout
 
 The finished image is a 2×2 grid on an off-white card with a white border

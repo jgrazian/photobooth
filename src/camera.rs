@@ -109,29 +109,12 @@ pub fn spawn(egui_ctx: EguiContext) -> Worker {
 }
 
 fn run(ctx: EguiContext, cmd_rx: Receiver<Cmd>, tx: Sender<Event>) {
-    let context = match Context::new() {
-        Ok(c) => c,
-        Err(e) => return fail(&ctx, &tx, format!("Failed to initialise gphoto2: {e}")),
-    };
-    let camera = match context.autodetect_camera().wait() {
-        Ok(c) => c,
-        Err(e) => {
-            return fail(
-                &ctx,
-                &tx,
-                format!("No camera detected ({e}). Is it on and connected?"),
-            );
-        }
+    let mut source = match open_source() {
+        Ok(s) => s,
+        Err(e) => return fail(&ctx, &tx, e),
     };
 
-    // Trade resolution for speed: a photobooth grid only needs ~1000px panels,
-    // so a small Basic JPEG transfers far faster than a full-res frame. Capturing
-    // to internal RAM also skips the (slow) SD-card write. All best-effort —
-    // unsupported keys are simply ignored.
-    configure_for_speed(&camera);
-    log_config_tree(&camera);
-
-    let model = camera.abilities().model().to_string();
+    let model = source.model();
     eprintln!("[camera] connected: {model}");
     let _ = tx.send(Event::Connected(model));
     let _ = tx.send(Event::Status(Status::Idle));
@@ -145,7 +128,7 @@ fn run(ctx: EguiContext, cmd_rx: Receiver<Cmd>, tx: Sender<Event>) {
     loop {
         match cmd_rx.try_recv() {
             Ok(Cmd::Start(cfg)) => {
-                run_session(&ctx, &camera, &context, &tx, cfg);
+                run_session(&ctx, source.as_mut(), &tx, cfg);
                 streaming = false;
             }
             Ok(Cmd::Preview) => {
@@ -158,7 +141,7 @@ fn run(ctx: EguiContext, cmd_rx: Receiver<Cmd>, tx: Sender<Event>) {
         }
 
         if streaming {
-            match grab_preview(&camera, &context) {
+            match source.preview() {
                 Ok(img) => {
                     let _ = tx.send(Event::Preview(img));
                     ctx.request_repaint();
@@ -175,12 +158,179 @@ fn run(ctx: EguiContext, cmd_rx: Receiver<Cmd>, tx: Sender<Event>) {
     }
 }
 
+/// A source of live-preview frames and full-resolution captures. Implemented by
+/// the real DSLR (gphoto2) and by the webcam fallback, so the session state
+/// machine in [`run_session`] doesn't care which one it's driving.
+trait CameraSource {
+    /// Human-readable model name, for the `Connected` event / logs.
+    fn model(&self) -> String;
+    /// Grab one live-view frame, decoded for display.
+    fn preview(&mut self) -> Result<ColorImage, String>;
+    /// Take a full-resolution shot (decoded image + original file bytes).
+    fn capture(&mut self) -> Result<Capture, String>;
+    /// Best-effort autofocus before a shot. No-op for sources without AF.
+    fn autofocus(&mut self) {}
+}
+
+/// Open a capture source. Prefers the real DSLR via gphoto2; if none is present
+/// (or `PHOTOBOOTH_WEBCAM` is set) it falls back to the Mac webcam so the booth
+/// can be exercised for testing without a camera attached.
+fn open_source() -> Result<Box<dyn CameraSource>, String> {
+    let force_webcam = std::env::var_os("PHOTOBOOTH_WEBCAM").is_some();
+    if !force_webcam {
+        match GphotoSource::open() {
+            Ok(s) => return Ok(Box::new(s)),
+            Err(e) => eprintln!("[camera] {e}; falling back to webcam"),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        webcam::WebcamSource::open().map(|s| Box::new(s) as Box<dyn CameraSource>)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("No DSLR detected and the webcam fallback is only built on macOS".to_string())
+    }
+}
+
+/// The real camera: a gphoto2 context + autodetected body.
+struct GphotoSource {
+    context: Context,
+    camera: Camera,
+}
+
+impl GphotoSource {
+    fn open() -> Result<Self, String> {
+        let context =
+            Context::new().map_err(|e| format!("Failed to initialise gphoto2: {e}"))?;
+        let camera = context
+            .autodetect_camera()
+            .wait()
+            .map_err(|e| format!("No DSLR detected ({e})"))?;
+
+        // Trade resolution for speed: a photobooth grid only needs ~1000px
+        // panels, so a small Basic JPEG transfers far faster than a full-res
+        // frame. Capturing to internal RAM also skips the (slow) SD-card write.
+        // All best-effort — unsupported keys are simply ignored.
+        configure_for_speed(&camera);
+        log_config_tree(&camera);
+
+        Ok(Self { context, camera })
+    }
+}
+
+impl CameraSource for GphotoSource {
+    fn model(&self) -> String {
+        self.camera.abilities().model().to_string()
+    }
+    fn preview(&mut self) -> Result<ColorImage, String> {
+        grab_preview(&self.camera, &self.context)
+    }
+    fn capture(&mut self) -> Result<Capture, String> {
+        capture_full(&self.camera, &self.context)
+    }
+    fn autofocus(&mut self) {
+        autofocus(&self.camera);
+    }
+}
+
+/// macOS webcam fallback via AVFoundation (nokhwa). Testing only: no autofocus
+/// tuning, no speed config — it just streams frames and grabs one on capture.
+#[cfg(target_os = "macos")]
+mod webcam {
+    use std::io::Cursor;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use egui::ColorImage;
+    use image::{DynamicImage, ImageFormat};
+    use nokhwa::pixel_format::RgbFormat;
+    use nokhwa::utils::{CameraIndex, RequestedFormat, RequestedFormatType};
+    use nokhwa::Camera;
+
+    use super::{to_color_image, Capture, CameraSource};
+
+    pub(super) struct WebcamSource {
+        camera: Camera,
+        name: String,
+    }
+
+    impl WebcamSource {
+        pub(super) fn open() -> Result<Self, String> {
+            request_permission();
+
+            let index = CameraIndex::Index(0);
+            let format =
+                RequestedFormat::new::<RgbFormat>(RequestedFormatType::AbsoluteHighestFrameRate);
+            let mut camera =
+                Camera::new(index, format).map_err(|e| format!("Opening webcam failed: {e}"))?;
+            camera
+                .open_stream()
+                .map_err(|e| format!("Starting webcam stream failed: {e}"))?;
+
+            let name = camera.info().human_name();
+            eprintln!("[webcam] streaming from {name}");
+            Ok(Self { camera, name })
+        }
+
+        /// Grab and decode one frame to RGBA.
+        fn grab(&mut self) -> Result<image::RgbaImage, String> {
+            let frame = self
+                .camera
+                .frame()
+                .map_err(|e| format!("Webcam frame failed: {e}"))?;
+            let rgb = frame
+                .decode_image::<RgbFormat>()
+                .map_err(|e| format!("Decoding webcam frame failed: {e}"))?;
+            Ok(DynamicImage::ImageRgb8(rgb).to_rgba8())
+        }
+    }
+
+    impl CameraSource for WebcamSource {
+        fn model(&self) -> String {
+            format!("Webcam — {}", self.name)
+        }
+
+        fn preview(&mut self) -> Result<ColorImage, String> {
+            self.grab().map(|img| to_color_image(&img))
+        }
+
+        fn capture(&mut self) -> Result<Capture, String> {
+            let image = self.grab()?;
+            // Encode to JPEG so the shot saves like a real camera file (JPEG has
+            // no alpha, so drop it first).
+            let mut bytes = Vec::new();
+            DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(image.clone()).to_rgb8())
+                .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Jpeg)
+                .map_err(|e| format!("Encoding webcam JPEG failed: {e}"))?;
+            Ok(Capture {
+                image,
+                bytes: bytes.into_boxed_slice(),
+                ext: "jpg".to_string(),
+            })
+        }
+    }
+
+    /// On macOS the first camera access must clear the AVFoundation privacy
+    /// prompt. `nokhwa_initialize` kicks it off; we then wait (bounded) for the
+    /// user to accept before opening the device. Elsewhere it's a no-op.
+    fn request_permission() {
+        nokhwa::nokhwa_initialize(|granted| {
+            eprintln!("[webcam] camera permission granted: {granted}");
+        });
+        let start = Instant::now();
+        while !nokhwa::nokhwa_check() && start.elapsed() < Duration::from_secs(30) {
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
 /// Run one full session (`cfg.shots` shots): countdown, capture, review, then
 /// composite.
 fn run_session(
     ctx: &EguiContext,
-    camera: &Camera,
-    context: &Context,
+    source: &mut dyn CameraSource,
     tx: &Sender<Event>,
     cfg: SessionConfig,
 ) {
@@ -197,16 +347,16 @@ fn run_session(
     };
 
     // Prime autofocus once when the shoot begins (live view must be active first).
-    if let Ok(img) = grab_preview(camera, context) {
+    if let Ok(img) = source.preview() {
         let _ = tx.send(Event::Preview(img));
         ctx.request_repaint();
     }
-    autofocus(camera);
+    source.autofocus();
 
     for shot in 0..cfg.shots {
         // Wake live view (it stops after each capture) so the countdown shows a
         // live feed and autofocus has an image to work with at capture time.
-        if let Ok(img) = grab_preview(camera, context) {
+        if let Ok(img) = source.preview() {
             let _ = tx.send(Event::Preview(img));
             ctx.request_repaint();
         }
@@ -225,7 +375,7 @@ fn run_session(
                 last_remaining = remaining;
                 let _ = tx.send(Event::Status(Status::Countdown { shot, remaining }));
             }
-            if let Ok(img) = grab_preview(camera, context) {
+            if let Ok(img) = source.preview() {
                 let _ = tx.send(Event::Preview(img));
             }
             ctx.request_repaint();
@@ -234,8 +384,8 @@ fn run_session(
         // --- Capture: refocus right before the shutter for a sharp frame ---
         let _ = tx.send(Event::Status(Status::Capturing { shot }));
         ctx.request_repaint();
-        autofocus(camera);
-        match capture_full(camera, context) {
+        source.autofocus();
+        match source.capture() {
             Ok(capture) => {
                 let _ = tx.send(Event::Captured {
                     index: shot,

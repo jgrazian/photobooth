@@ -13,5 +13,10 @@ lettre = { version = "0.11.22", default-features = false, features = ["smtp-tran
 serde = { version = "1", features = ["derive"] }
 yaml_serde = "0.10"
 
+# Webcam fallback for testing without a DSLR (see camera.rs). macOS-only — it
+# uses AVFoundation; the booth itself runs the gphoto2 DSLR path.
+[target.'cfg(target_os = "macos")'.dependencies]
+nokhwa = { version = "0.10", features = ["input-avfoundation"] }
+
 [profile.dev.package."*"]
 opt-level = 2
