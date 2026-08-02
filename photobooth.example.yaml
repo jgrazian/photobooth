@@ -1,0 +1,36 @@
+# Example photobooth config. Copy to `photobooth.yaml` (in the working
+# directory, or a directory you point at with `--config-dir <DIR>`) and edit.
+#
+# This is an alternative to the launch-time environment variables — every key
+# below maps to one. A real environment variable always wins over the file, so
+# you can override a single value on the command line without editing this file.
+# Omit any key to fall back to its built-in default; delete the sections you
+# don't use.
+
+# How the finished photo is delivered: "sms" (default; drop into the outbox for
+# the Mac iMessage watcher) or "email" (send over SMTP — see the email section).
+send_mode: sms
+
+# Start in fullscreen (kiosk/event use). F11 still toggles at runtime.
+fullscreen: true
+
+# Print the camera's full gPhoto2 config tree at startup.
+debug: false
+
+# Outbox folder for sms mode (defaults to ./captures/outbox). Point this at the
+# shared/Samba folder in production.
+outbox: /srv/photobooth/outbox
+
+# Optional caption across the bottom border of the composite.
+banner:
+  text: "Joey's Wedding"     # blank/omitted ⇒ no caption
+  font_size: 48              # pixel size
+  # font: /path/to/font.ttf  # defaults to the bundled Tangerine-Regular.ttf
+
+# Only needed when send_mode is "email".
+email:
+  smtp_host: smtp.gmail.com
+  smtp_user: you@gmail.com
+  smtp_pass: app_password          # Gmail requires an App Password
+  from_addr: "Photobooth <you@gmail.com>"
+  smtp_port: 587                   # 587 = STARTTLS (default), 465 = implicit TLS

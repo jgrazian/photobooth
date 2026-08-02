@@ -8,8 +8,10 @@ ab_glyph = "0.2.31"
 eframe = "0.34.3"
 egui = "0.34.3"
 gphoto2 = "3.4.1"
-image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif"] }
 lettre = { version = "0.11.22", default-features = false, features = ["smtp-transport", "builder", "pool", "rustls-tls", "hostname"] }
+serde = { version = "1", features = ["derive"] }
+yaml_serde = "0.10"
 
 [profile.dev.package."*"]
 opt-level = 2

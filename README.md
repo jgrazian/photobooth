@@ -129,6 +129,47 @@ image hosting is needed. Configure with environment variables:
 | `FROM_ADDR`     | e.g. `Photobooth <booth@example.com>`             |
 | `SMTP_PORT`     | optional; default `587` (STARTTLS), `465` = implicit TLS |
 
+## Configuration
+
+Everything is configured with the launch-time environment variables documented
+throughout this README. As an alternative, you can put the same settings in a
+**`photobooth.yaml`** file — handy for a permanent booth install where you don't
+want a long env-var launch line.
+
+The app looks for `photobooth.yaml` in the current directory, or in a directory
+you point at:
+
+```sh
+cargo run --release -- --config-dir /etc/photobooth   # loads /etc/photobooth/photobooth.yaml
+```
+
+Copy [`photobooth.example.yaml`](photobooth.example.yaml) to `photobooth.yaml`
+and edit it. Each key maps to one environment variable; omit a key to keep its
+default. A missing file is fine (env-only launches keep working); an invalid
+file or an unknown key is reported at startup so typos don't pass silently.
+
+**Precedence:** a real environment variable always beats the file, which beats
+the built-in default — so you can override a single value on the command line
+(e.g. `PHOTOBOOTH_SEND_MODE=email cargo run`) without touching the file.
+
+```yaml
+send_mode: sms
+fullscreen: true
+outbox: /srv/photobooth/outbox
+banner:
+  text: "Joey's Wedding"
+  font_size: 48
+email:
+  smtp_host: smtp.gmail.com
+  smtp_user: you@gmail.com
+  smtp_pass: app_password
+  from_addr: "Photobooth <you@gmail.com>"
+```
+
+> The Mac iMessage watcher (`mac/imessage-watcher.sh`) is a separate shell
+> script and still takes its own `PHOTOBOOTH_*` env vars — the config file
+> configures the booth app only.
+
 ## Running
 
 ```sh

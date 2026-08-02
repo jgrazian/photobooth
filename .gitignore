@@ -1,3 +1,5 @@
 /target
 /captures
 /composite-template.jpg
+# Real config may hold SMTP secrets; the tracked example is photobooth.example.yaml.
+/photobooth.yaml
