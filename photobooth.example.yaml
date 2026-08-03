@@ -42,6 +42,15 @@ composite:
   banner_box: 400              # box the banner graphic is scaled to fit
   background: [250, 250, 250]  # RGB "paper" colour behind the photos
 
+# Boomerang GIF mode (chosen at the booth via the settings picker). Capture rate
+# and playback rate are independent — see below. Defaults shown.
+boomerang:
+  frames: 16          # how many frames to record
+  interval_ms: 0      # delay between grabs (0 = as fast as the preview streams);
+                      # raise it to spread capture over a longer window
+  frame_delay_ms: 60  # playback speed per frame of the GIF + on-screen loop
+  resolution: 480     # GIF longest side in px; capped by the camera's liveview
+
 # Optional banner overlays on the composite. Both parts are off by default.
 banner:
   # image: /path/to/banner.png # graphic overlaid bottom-left (omitted ⇒ none)

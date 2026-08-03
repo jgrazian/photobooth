@@ -239,6 +239,13 @@ pub fn save_composite(dir: &Path, image: &RgbaImage) -> Result<PathBuf, String> 
     Ok(path)
 }
 
+/// Save the encoded boomerang GIF as `boomerang.gif` in `dir`.
+pub fn save_boomerang(dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    let path = dir.join("boomerang.gif");
+    std::fs::write(&path, bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{build, grid_dims};

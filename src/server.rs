@@ -133,8 +133,8 @@ impl Gallery {
 
     // --- Pages -------------------------------------------------------------
 
-    /// The gallery index: a thumbnail grid of every session's collage, newest
-    /// first.
+    /// The gallery index: a grid of every session's primary media, newest first.
+    /// Boomerangs show the animated GIF; photos show a static thumbnail.
     fn gallery_page(&self) -> Resp {
         let ids = self.session_ids();
         let content = if ids.is_empty() {
@@ -143,28 +143,42 @@ impl Gallery {
             let cards: String = ids
                 .iter()
                 .map(|id| {
+                    // Animated GIFs are served whole (a thumbnail would freeze
+                    // them); JPEGs get the lightweight thumbnail.
+                    let media = self.session_media(id).unwrap_or("composite.jpg");
+                    let src = if media.ends_with(".gif") {
+                        format!("/img/{id}/{media}")
+                    } else {
+                        format!("/thumb/{id}/{media}")
+                    };
                     format!(
                         "<a class=\"card\" href=\"/s/{id}\">\
-                           <img loading=\"lazy\" src=\"/thumb/{id}/composite.jpg\" alt=\"collage\">\
+                           <img loading=\"lazy\" src=\"{src}\" alt=\"\">\
                          </a>"
                     )
                 })
                 .collect();
             let n = ids.len();
             format!(
-                "<p class=\"sub\">{n} collage{} from the party</p><div class=\"grid\">{cards}</div>",
-                if n == 1 { "" } else { "s" }
+                "<p class=\"sub\">{n} {} from the party</p><div class=\"grid\">{cards}</div>",
+                if n == 1 { "memory" } else { "memories" }
             )
         };
         html(&page("Photo Booth Gallery", "Photo Booth", &content))
     }
 
-    /// One session: the collage large with a download button, then the
-    /// individual shots (each a download link).
+    /// One session: its media large with a download button, then (for photo
+    /// sessions) the individual shots, each a download link.
     fn session_page(&self, id: &str) -> Resp {
-        if !valid_id(id) || !self.dir.join(id).join("composite.jpg").is_file() {
+        let Some(media) = self.session_media(id) else {
             return text(404, "Not found");
-        }
+        };
+        let is_gif = media.ends_with(".gif");
+        let (noun, download_label) = if is_gif {
+            ("boomerang", "⬇ Download boomerang")
+        } else {
+            ("collage", "⬇ Download collage")
+        };
 
         let shots = self.session_shots(id);
         let shots_section = if shots.is_empty() {
@@ -189,8 +203,8 @@ impl Gallery {
 
         let content = format!(
             "<p><a class=\"back\" href=\"/\">← All photos</a></p>\
-             <div class=\"hero\"><img src=\"/img/{id}/composite.jpg\" alt=\"your collage\"></div>\
-             <div class=\"actions\"><a class=\"btn\" href=\"/dl/{id}/composite.jpg\">⬇ Download collage</a></div>\
+             <div class=\"hero\"><img src=\"/img/{id}/{media}\" alt=\"your {noun}\"></div>\
+             <div class=\"actions\"><a class=\"btn\" href=\"/dl/{id}/{media}\">{download_label}</a></div>\
              {shots_section}"
         );
         html(&page("Your Photos", "Your Photos", &content))
@@ -208,7 +222,7 @@ impl Gallery {
             return text(404, "Not found");
         };
         let mut resp = Response::from_data(bytes)
-            .with_header(header("Content-Type", "image/jpeg"))
+            .with_header(header("Content-Type", content_type(file)))
             .with_header(immutable());
         if download {
             let name = download_name(id, file);
@@ -255,7 +269,21 @@ impl Gallery {
 
     // --- captures/ scanning ------------------------------------------------
 
-    /// All session ids that have a finished collage, newest first.
+    /// The primary display/download file for a session: the collage, else the
+    /// boomerang GIF, else `None` (the session isn't finished / has neither).
+    fn session_media(&self, id: &str) -> Option<&'static str> {
+        if !valid_id(id) {
+            return None;
+        }
+        for media in ["composite.jpg", "boomerang.gif"] {
+            if self.dir.join(id).join(media).is_file() {
+                return Some(media);
+            }
+        }
+        None
+    }
+
+    /// All finished session ids (photo or boomerang), newest first.
     fn session_ids(&self) -> Vec<String> {
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return Vec::new();
@@ -264,7 +292,7 @@ impl Gallery {
             .flatten()
             .filter(|e| e.path().is_dir())
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|name| self.dir.join(name).join("composite.jpg").is_file())
+            .filter(|name| self.session_media(name).is_some())
             .collect();
         order_newest_first(names)
     }
@@ -310,9 +338,10 @@ fn valid_id(id: &str) -> bool {
     parse_id(id).is_some()
 }
 
-/// Servable filenames: the collage, or a numbered shot. Rejects anything else.
+/// Servable filenames: the collage, the boomerang GIF, or a numbered shot.
+/// Rejects anything else.
 fn valid_file(file: &str) -> bool {
-    file == "composite.jpg" || shot_index(file).is_some()
+    file == "composite.jpg" || file == "boomerang.gif" || shot_index(file).is_some()
 }
 
 /// The `<n>` in `shot-<n>.jpg`, if `file` is one.
@@ -323,13 +352,22 @@ fn shot_index(file: &str) -> Option<u32> {
         .ok()
 }
 
-/// Friendly download filename: `<id>.jpg` for the collage, `<id>-shot-<n>.jpg`
-/// for a single shot.
+/// Friendly download filename: `<id>.jpg` for the collage, `<id>.gif` for the
+/// boomerang, `<id>-shot-<n>.jpg` for a single shot.
 fn download_name(id: &str, file: &str) -> String {
-    if file == "composite.jpg" {
-        format!("{id}.jpg")
+    match file {
+        "composite.jpg" => format!("{id}.jpg"),
+        "boomerang.gif" => format!("{id}.gif"),
+        _ => format!("{id}-{file}"),
+    }
+}
+
+/// MIME type for a servable file (only `.jpg` and `.gif` occur).
+fn content_type(file: &str) -> &'static str {
+    if file.ends_with(".gif") {
+        "image/gif"
     } else {
-        format!("{id}-{file}")
+        "image/jpeg"
     }
 }
 

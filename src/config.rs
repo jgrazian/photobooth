@@ -24,6 +24,11 @@
 //!   outer_border: 100
 //!   banner_box: 400
 //!   background: [250, 250, 250]           # RGB "paper" colour
+//! boomerang:
+//!   frames: 16
+//!   interval_ms: 0                        # spacing between grabs (0 = fastest)
+//!   frame_delay_ms: 60                    # playback speed (~16 fps)
+//!   resolution: 480                       # GIF longest side, in pixels
 //! banner:
 //!   image: /path/to/banner.png            # graphic overlaid on the collage
 //!   text: "Joey's Wedding"
@@ -60,6 +65,8 @@ pub struct Config {
     pub webcam: bool,
     /// Collage layout geometry (panel size, borders, background).
     pub composite: Composite,
+    /// Boomerang-GIF capture and playback tuning.
+    pub boomerang: BoomerangConfig,
     /// Optional banner overlays on the composite.
     pub banner: Banner,
     /// Path this config was loaded from, if any. Not a YAML key — filled in by
@@ -78,8 +85,39 @@ impl Default for Config {
             debug: false,
             webcam: false,
             composite: Composite::default(),
+            boomerang: BoomerangConfig::default(),
             banner: Banner::default(),
             source: None,
+        }
+    }
+}
+
+/// Boomerang-GIF tuning. Capture rate and playback rate are independent: spacing
+/// captures out (`interval_ms`) records over a longer real-world window (more
+/// motion per frame), while `frame_delay_ms` sets how fast the loop plays back.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BoomerangConfig {
+    /// Number of frames recorded before ping-ponging them.
+    pub frames: usize,
+    /// Delay between frame grabs, in ms (on top of the camera's own grab time).
+    /// `0` records as fast as the preview streams.
+    pub interval_ms: u64,
+    /// How long each frame is shown, in ms — the GIF's and on-screen loop's
+    /// playback speed (60 ≈ 16 fps).
+    pub frame_delay_ms: u32,
+    /// Longest side of the GIF, in pixels. Capped by the camera's liveview
+    /// resolution (frames are only ever downscaled, never enlarged).
+    pub resolution: u32,
+}
+
+impl Default for BoomerangConfig {
+    fn default() -> Self {
+        Self {
+            frames: 16,
+            interval_ms: 100,
+            frame_delay_ms: 120,
+            resolution: 720,
         }
     }
 }
@@ -198,8 +236,7 @@ mod tests {
 
     #[test]
     fn partial_yaml_overrides_only_named_keys() {
-        let cfg: Config =
-            yaml_serde::from_str("http_port: 9000\nbanner:\n  text: Hi\n").unwrap();
+        let cfg: Config = yaml_serde::from_str("http_port: 9000\nbanner:\n  text: Hi\n").unwrap();
         assert_eq!(cfg.http_port, 9000);
         assert_eq!(cfg.banner.text.as_deref(), Some("Hi"));
         // Untouched keys keep their defaults.
@@ -211,10 +248,16 @@ mod tests {
     fn qr_base_url_trims_and_falls_back() {
         let mut cfg = Config::default();
         cfg.public_url = Some("https://booth.example.com/".into());
-        assert_eq!(cfg.qr_base_url(), ("https://booth.example.com".to_string(), false));
+        assert_eq!(
+            cfg.qr_base_url(),
+            ("https://booth.example.com".to_string(), false)
+        );
 
         cfg.public_url = None;
         cfg.http_port = 8080;
-        assert_eq!(cfg.qr_base_url(), ("http://localhost:8080".to_string(), true));
+        assert_eq!(
+            cfg.qr_base_url(),
+            ("http://localhost:8080".to_string(), true)
+        );
     }
 }

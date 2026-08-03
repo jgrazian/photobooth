@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::CreationContext;
 use egui::{
@@ -12,7 +12,8 @@ use egui::{
     TextureOptions, Vec2,
 };
 
-use crate::camera::{self, CameraSettings, Cmd, Event, SessionConfig, Status};
+use crate::animation;
+use crate::camera::{self, CameraSettings, CaptureMode, Cmd, Event, SessionConfig, Status};
 use crate::qr;
 
 /// What the UI is currently showing. Mirrors [`camera::Status`] but adds the
@@ -23,6 +24,7 @@ enum Phase {
     Countdown { shot: usize, remaining: u32 },
     Capturing { shot: usize },
     Review { shot: usize },
+    Recording,
     Compositing,
     Finished,
     Error,
@@ -41,9 +43,6 @@ pub struct PhotoboothApp {
     phase: Phase,
     model: Option<String>,
     error: Option<String>,
-    saved_path: Option<String>,
-    /// Transient caption shown in the control bar (e.g. after a successful send).
-    toast: Option<String>,
 
     /// Guest-chosen capture settings (shot count + countdown), edited via the
     /// round config button and applied at the next [`Self::begin_session`].
@@ -62,6 +61,13 @@ pub struct PhotoboothApp {
     last_captured: Option<TextureHandle>,
     composite: Option<TextureHandle>,
     thumbs: Vec<Option<TextureHandle>>,
+
+    /// Boomerang frames (unique, in capture order) shown looping on the finished
+    /// screen; empty for a photo session. Cycled via [`animation::boomerang_order`].
+    boomerang: Vec<TextureHandle>,
+    /// When the boomerang loop started, for picking the current frame by elapsed
+    /// time.
+    boomerang_start: Option<Instant>,
 }
 
 impl PhotoboothApp {
@@ -80,8 +86,6 @@ impl PhotoboothApp {
             phase: Phase::Connecting,
             model: None,
             error: None,
-            saved_path: None,
-            toast: None,
             config,
             show_config: false,
             download_url: None,
@@ -90,6 +94,8 @@ impl PhotoboothApp {
             last_captured: None,
             composite: None,
             thumbs: vec![None; config.shots],
+            boomerang: Vec::new(),
+            boomerang_start: None,
         }
     }
 
@@ -120,11 +126,15 @@ impl PhotoboothApp {
     fn begin_session(&mut self) {
         self.composite = None;
         self.last_captured = None;
-        self.saved_path = None;
         self.download_url = None;
         self.qr = None;
-        self.toast = None;
-        self.thumbs = vec![None; self.config.shots];
+        self.boomerang.clear();
+        self.boomerang_start = None;
+        // The thumbnail strip only applies to photo sessions.
+        self.thumbs = match self.config.mode {
+            CaptureMode::Photos => vec![None; self.config.shots],
+            CaptureMode::Boomerang => Vec::new(),
+        };
         self.phase = Phase::Countdown { shot: 0, remaining: self.config.countdown_secs as u32 };
         let _ = self.cmd_tx.send(Cmd::Start(self.config));
     }
@@ -148,6 +158,19 @@ impl PhotoboothApp {
             }
             Err(e) => eprintln!("[qr] {e}"),
         }
+    }
+
+    /// The boomerang frame to show right now, picked from the ping-pong order by
+    /// elapsed time. `None` for a photo session (empty frame list).
+    fn current_boomerang_frame(&self) -> Option<&TextureHandle> {
+        if self.boomerang.is_empty() {
+            return None;
+        }
+        let order = animation::boomerang_order(self.boomerang.len());
+        let delay = u128::from(self.cam.boomerang.frame_delay_ms.max(1));
+        let elapsed = self.boomerang_start.map_or(0, |s| s.elapsed().as_millis());
+        let step = (elapsed / delay) as usize;
+        self.boomerang.get(order[step % order.len()])
     }
 
     /// Drain everything the camera thread has sent us since the last frame.
@@ -178,7 +201,23 @@ impl PhotoboothApp {
                     if let Some(path) = &saved {
                         self.build_qr(path);
                     }
-                    self.saved_path = saved;
+                }
+                Event::Boomerang { frames, saved } => {
+                    self.boomerang = frames
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, img)| {
+                            self.egui_ctx.load_texture(
+                                format!("boomerang-{i}"),
+                                img,
+                                TextureOptions::LINEAR,
+                            )
+                        })
+                        .collect();
+                    self.boomerang_start = Some(Instant::now());
+                    if let Some(path) = &saved {
+                        self.build_qr(path);
+                    }
                 }
                 Event::Status(status) => self.phase = phase_from(status),
                 Event::Error(msg) => {
@@ -206,9 +245,16 @@ impl eframe::App for PhotoboothApp {
 
         self.pump_events();
 
-        // Keep spinners/animations alive while we're waiting on the camera.
-        if matches!(self.phase, Phase::Connecting | Phase::Compositing | Phase::Capturing { .. }) {
-            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        // Keep spinners/animations alive while we're waiting on the camera, and
+        // while a boomerang is looping on the finished screen.
+        let animating = matches!(self.phase, Phase::Finished) && !self.boomerang.is_empty();
+        if animating
+            || matches!(
+                self.phase,
+                Phase::Connecting | Phase::Recording | Phase::Compositing | Phase::Capturing { .. }
+            )
+        {
+            ui.ctx().request_repaint_after(Duration::from_millis(30));
         }
 
         let full = ui.max_rect();
@@ -256,11 +302,15 @@ impl PhotoboothApp {
     fn draw_image_area(&mut self, ui: &mut egui::Ui, rect: Rect) {
         // Background image for the current phase.
         match &self.phase {
-            Phase::Ready | Phase::Countdown { .. } | Phase::Capturing { .. } => {
+            Phase::Ready | Phase::Countdown { .. } | Phase::Capturing { .. } | Phase::Recording => {
                 paint_fit(ui, rect, self.live.as_ref());
             }
             Phase::Review { .. } => paint_fit(ui, rect, self.last_captured.as_ref()),
-            Phase::Finished => paint_fit(ui, rect, self.composite.as_ref()),
+            // A boomerang loops its captured frames; a photo shows the composite.
+            Phase::Finished => {
+                let frame = self.current_boomerang_frame().or(self.composite.as_ref());
+                paint_fit(ui, rect, frame);
+            }
             _ => {}
         }
 
@@ -280,7 +330,12 @@ impl PhotoboothApp {
                 }
             }
             Phase::Countdown { shot, remaining } => {
-                draw_countdown(ui, rect, shot, remaining, self.config.shots)
+                // Boomerang is a single take, so it drops the "Photo N of M" badge.
+                let total = match self.config.mode {
+                    CaptureMode::Photos => self.config.shots,
+                    CaptureMode::Boomerang => 1,
+                };
+                draw_countdown(ui, rect, shot, remaining, total)
             }
             Phase::Capturing { shot } => {
                 progress_badge(ui, rect, shot, self.config.shots);
@@ -290,6 +345,7 @@ impl PhotoboothApp {
                 progress_badge(ui, rect, shot, self.config.shots);
                 corner_check(ui, rect);
             }
+            Phase::Recording => center_message(ui, rect, "Strike a pose!", Color32::WHITE),
             Phase::Compositing => center_message(ui, rect, "Creating your photo…", Color32::WHITE),
             Phase::Finished => self.draw_qr_panel(ui, rect),
         }
@@ -335,23 +391,6 @@ impl PhotoboothApp {
         );
         if place_button(ui, take_rect, take_label, GREEN, can_take) {
             self.begin_session();
-        }
-
-        // Caption above the buttons: a transient toast, else the saved path.
-        let caption = self.toast.clone().or_else(|| {
-            finished
-                .then(|| self.saved_path.clone())
-                .flatten()
-                .map(|p| format!("Saved to {p}"))
-        });
-        if let Some(text) = caption {
-            ui.painter().text(
-                Pos2::new(bar.center().x, bar.min.y + 12.0),
-                Align2::CENTER_TOP,
-                text,
-                FontId::proportional(15.0),
-                Color32::from_gray(190),
-            );
         }
     }
 
@@ -479,7 +518,12 @@ impl PhotoboothApp {
         } else {
             Color32::from_gray(235)
         };
-        count_icon(ui.painter(), center, r, self.config.shots, Color32::BLACK, bg);
+        match self.config.mode {
+            CaptureMode::Photos => {
+                count_icon(ui.painter(), center, r, self.config.shots, Color32::BLACK, bg)
+            }
+            CaptureMode::Boomerang => boomerang_icon(ui.painter(), center, r, Color32::BLACK, bg),
+        }
 
         if resp.clicked() {
             self.show_config = true;
@@ -493,71 +537,94 @@ impl PhotoboothApp {
         let cx = full.center().x;
         let (w, h) = (full.width(), full.height());
 
-        // Title.
-        let title_size = (h * 0.05).clamp(22.0, 40.0);
+        // --- Title ---
+        let title_size = (h * 0.055).clamp(18.0, 40.0);
+        let title_y = full.min.y + (h * 0.035).max(8.0);
         ui.painter().text(
-            Pos2::new(cx, full.min.y + h * 0.06),
+            Pos2::new(cx, title_y),
             Align2::CENTER_TOP,
             "Photo Booth Settings",
             FontId::proportional(title_size),
             Color32::WHITE,
         );
 
-        let label_size = (h * 0.035).clamp(16.0, 28.0);
-        let card = (w * 0.15).clamp(110.0, 200.0);
-        let gap = (w * 0.045).clamp(20.0, 56.0);
-
-        // --- Photos ---
-        let photos_label_y = full.min.y + h * 0.22;
-        ui.painter().text(
-            Pos2::new(cx, photos_label_y),
-            Align2::CENTER_CENTER,
-            "Photos",
-            FontId::proportional(label_size),
-            Color32::from_gray(190),
+        // Done button reserved at the bottom; laid out first so the rows size
+        // themselves to whatever space is left.
+        let btn_w = (w * 0.4).clamp(160.0, 300.0);
+        let btn_h = (h * 0.12).clamp(40.0, 72.0);
+        let done_rect = Rect::from_center_size(
+            Pos2::new(cx, full.max.y - (h * 0.04).max(8.0) - btn_h / 2.0),
+            Vec2::new(btn_w, btn_h),
         );
-        let photos_y = photos_label_y + h * 0.045;
-        let counts = [1usize, 2, 4];
-        let total = counts.len() as f32 * card + (counts.len() as f32 - 1.0) * gap;
+
+        // Content region between the title and the Done button.
+        let content_top = title_y + title_size + (h * 0.02).max(6.0);
+        let content_bottom = done_rect.top() - (h * 0.02).max(8.0);
+        let content_h = (content_bottom - content_top).max(1.0);
+
+        let label_size = (h * 0.03).clamp(12.0, 24.0);
+        let label_gap = label_size * 1.4;
+        let row_gap = (content_h * 0.05).clamp(8.0, 28.0);
+        let card_gap = (w * 0.025).clamp(10.0, 40.0);
+
+        // The layout row is four square cards (1 / 2 / 4 / GIF); the timer row is
+        // three shorter cards below it. Size the layout card to fit both the
+        // width (4 across) and the height budget, so the whole picker fits small
+        // (~600px) screens without overlapping.
+        let card_by_width = (w * 0.94 - 3.0 * card_gap) / 4.0;
+        let card_by_height = ((content_h - 2.0 * label_gap - row_gap) / 1.55).max(1.0);
+        let card = card_by_width.min(card_by_height).clamp(48.0, 190.0);
+        let timer_h = card * 0.55; // timers are used less, so they're smaller
+
+        // Vertically centre the two-row block in the content region.
+        let block_h = label_gap + card + row_gap + label_gap + timer_h;
+        let mut y = content_top + (content_h - block_h).max(0.0) * 0.5;
+
+        let section = |ui: &mut egui::Ui, y: &mut f32, label: &str| {
+            ui.painter().text(
+                Pos2::new(cx, *y),
+                Align2::CENTER_TOP,
+                label,
+                FontId::proportional(label_size),
+                Color32::from_gray(190),
+            );
+            *y += label_gap;
+        };
+
+        // --- Layout: photo counts, plus boomerang as a 4th option ---
+        section(ui, &mut y, "Layout");
+        let total = 4.0 * card + 3.0 * card_gap;
         let mut x = cx - total / 2.0;
-        for &n in &counts {
-            let rect = Rect::from_min_size(Pos2::new(x, photos_y), Vec2::splat(card));
-            if photo_card(ui, rect, n, self.config.shots == n) {
+        for &n in &[1usize, 2, 4] {
+            let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::splat(card));
+            let selected = self.config.mode == CaptureMode::Photos && self.config.shots == n;
+            if photo_card(ui, rect, n, selected) {
+                self.config.mode = CaptureMode::Photos;
                 self.config.shots = n;
             }
-            x += card + gap;
+            x += card + card_gap;
         }
+        let boom_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::splat(card));
+        if boomerang_card(ui, boom_rect, self.config.mode == CaptureMode::Boomerang) {
+            self.config.mode = CaptureMode::Boomerang;
+        }
+        y += card + row_gap;
 
         // --- Timer ---
-        let timer_label_y = photos_y + card + h * 0.06;
-        ui.painter().text(
-            Pos2::new(cx, timer_label_y),
-            Align2::CENTER_CENTER,
-            "Timer",
-            FontId::proportional(label_size),
-            Color32::from_gray(190),
-        );
-        let timer_y = timer_label_y + h * 0.045;
+        section(ui, &mut y, "Timer");
         let secs = [3u64, 5, 7];
-        let tcard_h = (card * 0.62).clamp(64.0, 130.0);
-        let ttotal = secs.len() as f32 * card + (secs.len() as f32 - 1.0) * gap;
+        let ttotal = secs.len() as f32 * card + (secs.len() as f32 - 1.0) * card_gap;
         let mut tx = cx - ttotal / 2.0;
         for &s in &secs {
-            let rect = Rect::from_min_size(Pos2::new(tx, timer_y), Vec2::new(card, tcard_h));
+            let rect = Rect::from_min_size(Pos2::new(tx, y), Vec2::new(card, timer_h));
             if timer_card(ui, rect, s, self.config.countdown_secs == s) {
                 self.config.countdown_secs = s;
             }
-            tx += card + gap;
+            tx += card + card_gap;
         }
 
-        // Done.
-        let btn_w = (w * 0.3).clamp(180.0, 300.0);
-        let btn_h = (h * 0.1).clamp(48.0, 76.0);
-        let btn_rect = Rect::from_center_size(
-            Pos2::new(cx, full.max.y - h * 0.05 - btn_h / 2.0),
-            Vec2::new(btn_w, btn_h),
-        );
-        if place_button(ui, btn_rect, "Done", GREEN, true) {
+        // --- Done ---
+        if place_button(ui, done_rect, "Done", GREEN, true) {
             self.show_config = false;
         }
     }
@@ -591,6 +658,35 @@ fn timer_card(ui: &mut egui::Ui, rect: Rect, secs: u64, selected: bool) -> bool 
         Align2::CENTER_CENTER,
         format!("{secs}s"),
         FontId::proportional((rect.height() * 0.42).clamp(20.0, 44.0)),
+        Color32::WHITE,
+    );
+    resp.clicked()
+}
+
+/// A selectable card for boomerang mode: the boomerang glyph plus a "Boomerang"
+/// label, matching the photo-count cards' layout.
+fn boomerang_card(ui: &mut egui::Ui, rect: Rect, selected: bool) -> bool {
+    let resp = card_frame(ui, rect, "boomerang-card", selected);
+    let icon_r = rect.height() * 0.26;
+    let icon_c = Pos2::new(rect.center().x, rect.top() + rect.height() * 0.40);
+    boomerang_icon(ui.painter(), icon_c, icon_r, Color32::BLACK, Color32::WHITE);
+    // "Boomerang" is long, so shrink the font to fit the card width when needed.
+    let label = "Boomerang";
+    let base = (rect.height() * 0.16).clamp(12.0, 24.0);
+    let galley =
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), FontId::proportional(base), Color32::WHITE);
+    let avail = rect.width() * 0.88;
+    let size = if galley.size().x > avail {
+        base * avail / galley.size().x
+    } else {
+        base
+    };
+    ui.painter().text(
+        Pos2::new(rect.center().x, rect.bottom() - rect.height() * 0.16),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(size),
         Color32::WHITE,
     );
     resp.clicked()
@@ -651,6 +747,25 @@ fn count_icon(
     }
 }
 
+/// Draw a black-on-white "boomerang" glyph: a filled `bg` circle with a bent
+/// `fg` bar (rounded caps/joint) inside it — the counterpart to [`count_icon`]
+/// for GIF mode.
+fn boomerang_icon(painter: &egui::Painter, center: Pos2, radius: f32, fg: Color32, bg: Color32) {
+    painter.circle_filled(center, radius, bg);
+    // Three points forming a bent bar: a corner with two arms (an "L"/chevron).
+    let corner = center + Vec2::new(radius * 0.28, radius * 0.34);
+    let arm_up = center + Vec2::new(radius * 0.30, -radius * 0.48);
+    let arm_left = center + Vec2::new(-radius * 0.50, -radius * 0.06);
+    let width = radius * 0.30;
+    let stroke = Stroke::new(width, fg);
+    painter.line_segment([corner, arm_up], stroke);
+    painter.line_segment([corner, arm_left], stroke);
+    // Round the caps and the joint with filled dots.
+    for p in [corner, arm_up, arm_left] {
+        painter.circle_filled(p, width * 0.5, fg);
+    }
+}
+
 /// Place a filled, rounded button filling `rect`. When `enabled` is false it is
 /// greyed out and unclickable. Returns whether it was clicked this frame.
 fn place_button(ui: &mut egui::Ui, rect: Rect, label: &str, fill: Color32, enabled: bool) -> bool {
@@ -696,7 +811,10 @@ fn draw_countdown(ui: &egui::Ui, rect: Rect, shot: usize, remaining: u32, total:
         FontId::proportional(190.0),
         Color32::WHITE,
     );
-    progress_badge(ui, rect, shot, total);
+    // Single-take sessions (boomerang) drop the "Photo N of M" badge.
+    if total > 1 {
+        progress_badge(ui, rect, shot, total);
+    }
 }
 
 /// "Photo N of M" badge at the top of the screen.
@@ -743,6 +861,7 @@ fn phase_from(status: Status) -> Phase {
         Status::Countdown { shot, remaining } => Phase::Countdown { shot, remaining },
         Status::Capturing { shot } => Phase::Capturing { shot },
         Status::Review { shot } => Phase::Review { shot },
+        Status::Recording => Phase::Recording,
         Status::Compositing => Phase::Compositing,
         Status::Done => Phase::Finished,
     }

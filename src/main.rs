@@ -87,6 +87,7 @@ fn main() -> eframe::Result {
     let cam = CameraSettings {
         captures_dir: cfg.captures_dir.clone(),
         composite: cfg.composite.clone(),
+        boomerang: cfg.boomerang.clone(),
         banner: cfg.banner.clone(),
         webcam: cfg.webcam,
         debug: cfg.debug,

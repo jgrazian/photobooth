@@ -1,8 +1,8 @@
 # Photobooth
 
 A touchscreen photobooth that drives a tethered Nikon (or other gPhoto2-supported)
-camera: live preview, a 3-2-1 countdown, four shots, then a 2×2 composite the guest
-downloads by **scanning a QR code**.
+camera: live preview, a 3-2-1 countdown, then either a photo composite or an
+animated **boomerang GIF** — the guest downloads it by **scanning a QR code**.
 
 Built with [`gphoto2`](https://crates.io/crates/gphoto2),
 [`egui`](https://github.com/emilk/egui)/`eframe`, `image`, `tiny_http`, `qrcode`,
@@ -11,24 +11,52 @@ and `clap`.
 ## Flow
 
 1. **Take Photo** → live preview with a big 3-2-1 countdown overlay.
-2. The camera autofocuses and captures — repeated **4 times**.
-3. The shots are composited into a single 2×2 image, saved to `./captures/`.
+2. The camera autofocuses and captures — repeated for the chosen shot count.
+3. The shots are composited into a single grid image, saved to `./captures/`.
 4. The finished screen shows a **QR code**. The guest scans it to open a mobile
    web page where they download their collage and individual shots — and can
-   browse every collage made at the party. **Take New Photo** resets for the
+   browse everything made at the party. **Take New Photo** resets for the
    next guest.
+
+### Boomerang (GIF) mode
+
+The round settings button (top-right, shown when idle) opens a picker with a
+**Mode** row: **Photos** or **Boomerang**. In boomerang mode a single countdown
+is followed by a short burst of live-preview frames, looped forward-and-back into
+a seamless animated GIF (`boomerang.gif`) that plays on the finished screen and
+in the web gallery. Everything else — the QR code, downloads, the gallery — works
+the same; boomerang sessions just serve a GIF instead of a JPEG collage.
+
+Frames come from the **live-preview stream**, not full captures: a tethered DSLR
+shot is ~1 s each (mirror + shutter + USB download), so 16 full-res frames would
+take ~16 s — far too slow for motion. The preview streams at ~15-25 fps, and its
+native resolution is usually well above the GIF cap, so the quality lever is
+`boomerang.resolution` (raising it keeps more liveview detail, up to whatever your
+camera's liveview outputs). Tune the feel under the `boomerang` key:
+
+| `boomerang.` key | Default | What it does                                              |
+| ---------------- | ------- | --------------------------------------------------------- |
+| `frames`         | `16`    | frames recorded before ping-ponging                       |
+| `interval_ms`    | `0`     | delay between grabs; raise it to spread capture over a longer window (more motion per frame) |
+| `frame_delay_ms` | `60`    | playback speed per frame (~16 fps) of the GIF + on-screen loop |
+| `resolution`     | `480`   | GIF longest side in px; capped by the camera's liveview   |
+
+Capture rate and playback rate are independent: if you slow capture with
+`interval_ms`, raise `frame_delay_ms` to match if you want the loop to play at
+natural speed rather than sped up.
 
 ## Photo distribution (QR + web gallery)
 
 The booth *is* the web server. It runs a small HTTP server (see `src/server.rs`)
 on a background thread that serves straight off the `./captures/` directory:
 
-| Route            | Page                                                        |
-| ---------------- | ----------------------------------------------------------- |
-| `/`              | Gallery: every session's collage, newest first.             |
-| `/s/<id>`        | One session: the collage + individual shots, with downloads.|
-| `/img/<id>/<f>`  | Image bytes, shown inline.                                   |
-| `/dl/<id>/<f>`   | Image bytes as a download (attachment).                     |
+| Route             | Page                                                          |
+| ----------------- | ------------------------------------------------------------- |
+| `/`               | Gallery: every session (photo or boomerang), newest first.    |
+| `/s/<id>`         | One session: the collage/GIF + any shots, with downloads.     |
+| `/img/<id>/<f>`   | Image bytes, shown inline.                                     |
+| `/thumb/<id>/<f>` | A small cached JPEG thumbnail, for the gallery grids.         |
+| `/dl/<id>/<f>`    | Image bytes as a download (attachment).                       |
 
 The QR shown on the finished screen encodes `<public_url>/s/<session-id>`.
 

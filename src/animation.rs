@@ -5,20 +5,11 @@
 //! takes ~1 s) and loops them as a **boomerang**: the frames are played forward
 //! and then back, so the clip loops seamlessly without the last frame needing
 //! to match the first. This module owns just the encoding — buffering the
-//! frames lives on the camera thread.
-//!
-// Not yet wired to a caller: the capture/UI path that feeds it preview frames
-// is the next step. Remove this once GIF mode calls `encode_boomerang`.
-#![allow(dead_code)]
+//! frames lives on the camera thread (see `run_boomerang`), and the finished
+//! screen replays the same order on-screen using [`FRAME_DELAY_MS`].
 
 use image::codecs::gif::{GifEncoder, Repeat};
 use image::{Delay, Frame, RgbaImage, imageops};
-
-/// Longest side of the encoded GIF, in pixels. GIFs balloon fast and iMessage /
-/// social compress them hard anyway, so a small frame keeps files sendable
-/// without a visible quality cost. Frames already smaller than this are left
-/// untouched.
-const MAX_SIDE: u32 = 480;
 
 /// GIF encoder speed (1 = best quality/slowest, 30 = fastest/worst). A booth
 /// wants the loop ready quickly, so trade a little quality for latency.
@@ -26,19 +17,24 @@ const ENCODER_SPEED: i32 = 10;
 
 /// Build a seamless boomerang GIF from `frames` and return the encoded bytes.
 ///
-/// Each frame is shown for `frame_delay_ms`. Frames are downscaled so the
-/// longest side is at most [`MAX_SIDE`]. The loop is forward then reversed
-/// (excluding the two endpoints, which would otherwise pause on a doubled
-/// frame at each turnaround) and repeats forever.
+/// Each frame is shown for `frame_delay_ms`, and frames are downscaled so the
+/// longest side is at most `max_side` (frames already smaller are left as-is —
+/// the effective ceiling is the camera's liveview resolution). The loop is
+/// forward then reversed (excluding the two endpoints, which would otherwise
+/// pause on a doubled frame at each turnaround) and repeats forever.
 ///
 /// Blocking (encodes every frame) — run it off the egui thread.
-pub fn encode_boomerang(frames: &[RgbaImage], frame_delay_ms: u32) -> Result<Vec<u8>, String> {
+pub fn encode_boomerang(
+    frames: &[RgbaImage],
+    frame_delay_ms: u32,
+    max_side: u32,
+) -> Result<Vec<u8>, String> {
     if frames.is_empty() {
         return Err("no frames to encode".into());
     }
 
     // Downscale each source frame once; the boomerang reuses these by index.
-    let scaled: Vec<RgbaImage> = frames.iter().map(|f| downscale(f, MAX_SIDE)).collect();
+    let scaled: Vec<RgbaImage> = frames.iter().map(|f| downscale(f, max_side)).collect();
 
     let mut out = Vec::new();
     {
@@ -62,7 +58,8 @@ pub fn encode_boomerang(frames: &[RgbaImage], frame_delay_ms: u32) -> Result<Vec
 /// Index order for a boomerang of `n` frames: `0,1,…,n-1,n-2,…,1`. The reverse
 /// leg skips both endpoints so neither the first nor last frame is shown twice
 /// in a row at the turnaround. Degenerate lengths (0/1/2) just play forward.
-fn boomerang_order(n: usize) -> Vec<usize> {
+/// Shared with the UI so the on-screen replay matches the encoded GIF.
+pub fn boomerang_order(n: usize) -> Vec<usize> {
     let mut order: Vec<usize> = (0..n).collect();
     if n > 2 {
         order.extend((1..n - 1).rev());
@@ -109,7 +106,7 @@ mod tests {
             solid(64, 48, [30, 200, 30, 255]),
             solid(64, 48, [30, 30, 200, 255]),
         ];
-        let bytes = encode_boomerang(&frames, 60).unwrap();
+        let bytes = encode_boomerang(&frames, 60, 480).unwrap();
         // GIF89a magic header, and non-trivial output.
         assert_eq!(&bytes[..6], b"GIF89a");
         assert!(bytes.len() > 100, "gif looks empty: {} bytes", bytes.len());
@@ -123,6 +120,6 @@ mod tests {
 
     #[test]
     fn empty_input_errors() {
-        assert!(encode_boomerang(&[], 60).is_err());
+        assert!(encode_boomerang(&[], 60, 480).is_err());
     }
 }
