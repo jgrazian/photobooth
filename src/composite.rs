@@ -1,14 +1,13 @@
 //! Builds the final photo grid from the captured shots (1, 2, or 4 panels).
 //!
-//! Two optional, independent embellishments are configured via the environment:
+//! Layout geometry (panel size, borders, background) comes from the
+//! [`Composite`] config. Two optional, independent embellishments come from the
+//! [`Banner`] config:
 //!
-//! - `PHOTOBOOTH_BANNER_IMAGE` — path to a graphic overlaid on the bottom-left
-//!   of the collage (unset ⇒ no banner graphic — the default).
-//! - A caption printed across the top border:
-//!   - `PHOTOBOOTH_BANNER_TEXT` — the text to render (unset/blank ⇒ no caption).
-//!   - `PHOTOBOOTH_BANNER_FONT_SIZE` — pixel size (default `48`).
-//!   - `PHOTOBOOTH_BANNER_FONT` — path to a `.ttf`/`.otf` font file (defaults to
-//!     the bundled Tangerine font).
+//! - `banner.image` — a graphic overlaid on the bottom-left of the collage
+//!   (`None` ⇒ no banner graphic — the default).
+//! - A caption printed across the top border (`banner.text`, `banner.font_size`,
+//!   `banner.font`); `None`/blank text ⇒ no caption.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,21 +15,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
 use image::{Rgba, RgbaImage, imageops};
 
-/// Width each captured shot is scaled to inside the grid.
-const PANEL_W: u32 = 1000;
-/// White border between adjacent panels (the interior border).
-const INNER_BORDER: u32 = 24;
-/// White border around the edge of the canvas.
-const OUTER_BORDER: u32 = 100;
-/// Bounding box the banner is scaled to fit (preserving aspect ratio).
-const BANNER_BOX: u32 = 400;
-/// Canvas background colour (the "paper" behind the photos).
-const BG: Rgba<u8> = Rgba([250, 250, 250, 255]);
+use crate::config::{Banner, Composite};
 
-/// Default banner-text size when `PHOTOBOOTH_BANNER_FONT_SIZE` is unset.
-const DEFAULT_FONT_SIZE: f32 = 80.0;
 /// Default caption font, embedded at build time so it always ships with the
-/// binary. Overridden by a `.ttf`/`.otf` path in `PHOTOBOOTH_BANNER_FONT`.
+/// binary. Overridden by a `.ttf`/`.otf` path in `banner.font`.
 const DEFAULT_FONT_TTF: &[u8] = include_bytes!("../assets/Tangerine-Regular.ttf");
 
 /// Arrange the shots onto a solid background, laid out by [`grid_dims`] for the
@@ -38,30 +26,35 @@ const DEFAULT_FONT_TTF: &[u8] = include_bytes!("../assets/Tangerine-Regular.ttf"
 ///
 /// The panel height is derived from the first shot's aspect ratio; every DSLR
 /// frame in a session shares the same ratio, so the grid stays uniform.
-pub fn build(shots: &[RgbaImage]) -> RgbaImage {
+pub fn build(shots: &[RgbaImage], comp: &Composite, banner: &Banner) -> RgbaImage {
     let (cols, rows) = grid_dims(shots.len());
+    // Guard against a zero panel width in config (would make a 0-sized image).
+    let panel_w = comp.panel_width.max(1);
+    let outer = comp.outer_border;
+    let inner = comp.inner_border;
     let (sw, sh) = shots
         .first()
         .map(|s| (s.width().max(1), s.height().max(1)))
         .unwrap_or((3, 2));
-    let panel_h = ((u64::from(PANEL_W) * u64::from(sh)) / u64::from(sw)) as u32;
+    let panel_h = (((u64::from(panel_w) * u64::from(sh)) / u64::from(sw)) as u32).max(1);
 
     // Two outer borders plus one interior border between each row/column.
-    let canvas_w = OUTER_BORDER * 2 + PANEL_W * cols + INNER_BORDER * (cols - 1);
-    let canvas_h = OUTER_BORDER * 2 + panel_h * rows + INNER_BORDER * (rows - 1);
-    let mut canvas = RgbaImage::from_pixel(canvas_w, canvas_h, BG);
+    let canvas_w = outer * 2 + panel_w * cols + inner * (cols - 1);
+    let canvas_h = outer * 2 + panel_h * rows + inner * (rows - 1);
+    let bg = Rgba([comp.background[0], comp.background[1], comp.background[2], 255]);
+    let mut canvas = RgbaImage::from_pixel(canvas_w, canvas_h, bg);
 
     for (i, shot) in shots.iter().take((cols * rows) as usize).enumerate() {
-        let resized = imageops::resize(shot, PANEL_W, panel_h, imageops::FilterType::Triangle);
+        let resized = imageops::resize(shot, panel_w, panel_h, imageops::FilterType::Triangle);
         let col = i as u32 % cols;
         let row = i as u32 / cols;
-        let x = OUTER_BORDER + col * (PANEL_W + INNER_BORDER);
-        let y = OUTER_BORDER + row * (panel_h + INNER_BORDER);
+        let x = outer + col * (panel_w + inner);
+        let y = outer + row * (panel_h + inner);
         imageops::overlay(&mut canvas, &resized, i64::from(x), i64::from(y));
     }
 
-    overlay_banner(&mut canvas);
-    overlay_banner_text(&mut canvas);
+    overlay_banner(&mut canvas, banner, comp.banner_box);
+    overlay_banner_text(&mut canvas, banner, comp.outer_border);
 
     canvas
 }
@@ -86,92 +79,60 @@ fn grid_dims(count: usize) -> (u32, u32) {
 /// for the given shot `count` (1, 2, or 4) and save it to
 /// `./composite-template.jpg`. Lets you iterate on the layout (borders, banner,
 /// caption) without a camera. Returns the saved path.
-pub fn render_template(count: usize) -> Result<PathBuf, String> {
+pub fn render_template(count: usize, comp: &Composite, banner: &Banner) -> Result<PathBuf, String> {
     // A 3:2 black box stands in for each DSLR frame.
     let black = RgbaImage::from_pixel(1500, 1000, Rgba([0, 0, 0, 255]));
     let shots: Vec<RgbaImage> = vec![black; count.max(1)];
-    let grid = build(&shots);
+    let grid = build(&shots, comp, banner);
     let path = PathBuf::from("composite-template.jpg");
     encode_jpg(&path, &grid)?;
     Ok(path)
 }
 
 /// Composite the configured banner graphic onto the bottom-left corner of the
-/// canvas, flush to the edge so it sits over the outer white border. No-op when
-/// `PHOTOBOOTH_BANNER_IMAGE` is unset (the default — no banner); on a load
-/// failure it logs and leaves the image untouched.
-fn overlay_banner(canvas: &mut RgbaImage) {
-    let Some(path) = std::env::var("PHOTOBOOTH_BANNER_IMAGE")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-    else {
+/// canvas, flush to the edge so it sits over the outer white border, scaled to
+/// fit `banner_box`. No-op when `banner.image` is unset (the default — no
+/// banner); on a load failure it logs and leaves the image untouched.
+fn overlay_banner(canvas: &mut RgbaImage, banner: &Banner, banner_box: u32) {
+    let Some(path) = &banner.image else {
         return;
     };
-    let banner = match image::open(&path) {
+    let box_side = banner_box.max(1);
+    let img = match image::open(path) {
         Ok(img) => img
-            .resize(BANNER_BOX, BANNER_BOX, imageops::FilterType::Triangle)
+            .resize(box_side, box_side, imageops::FilterType::Triangle)
             .into_rgba8(),
         Err(e) => {
-            eprintln!("skip banner overlay: read {path}: {e}");
+            eprintln!("skip banner overlay: read {}: {e}", path.display());
             return;
         }
     };
-    let y = canvas.height().saturating_sub(banner.height());
-    imageops::overlay(canvas, &banner, 0, i64::from(y));
+    let y = canvas.height().saturating_sub(img.height());
+    imageops::overlay(canvas, &img, 0, i64::from(y));
 }
 
-/// Optional caption rendered in black across the top outer border. Configured
-/// entirely from the environment (see the module docs).
-struct BannerText {
-    text: String,
-    font_size: f32,
-    /// Override font path; `None` uses the embedded [`DEFAULT_FONT_TTF`].
-    font_path: Option<String>,
-}
-
-impl BannerText {
-    /// Read the caption config from the environment; `None` when no text is set.
-    fn from_env() -> Option<Self> {
-        let text = std::env::var("PHOTOBOOTH_BANNER_TEXT").ok()?;
-        if text.trim().is_empty() {
-            return None;
+/// Load the caption font: the override path, or the embedded default.
+fn load_banner_font(path: Option<&Path>) -> Result<FontVec, String> {
+    match path {
+        Some(p) => {
+            let bytes = std::fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))?;
+            FontVec::try_from_vec(bytes).map_err(|e| format!("parse {}: {e}", p.display()))
         }
-        let font_size = std::env::var("PHOTOBOOTH_BANNER_FONT_SIZE")
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|s| *s > 0.0)
-            .unwrap_or(DEFAULT_FONT_SIZE);
-        let font_path = std::env::var("PHOTOBOOTH_BANNER_FONT")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-        Some(Self {
-            text,
-            font_size,
-            font_path,
-        })
-    }
-
-    /// Load the configured font: the override path, or the embedded default.
-    fn load_font(&self) -> Result<FontVec, String> {
-        match &self.font_path {
-            Some(path) => {
-                let bytes = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
-                FontVec::try_from_vec(bytes).map_err(|e| format!("parse {path}: {e}"))
-            }
-            None => FontVec::try_from_vec(DEFAULT_FONT_TTF.to_vec())
-                .map_err(|e| format!("parse bundled font: {e}")),
-        }
+        None => FontVec::try_from_vec(DEFAULT_FONT_TTF.to_vec())
+            .map_err(|e| format!("parse bundled font: {e}")),
     }
 }
 
 /// Draw the configured caption in black, horizontally centred and vertically
-/// centred within the top outer-border band. No-op when unconfigured; on any
-/// failure (missing/invalid font) it logs and leaves the image untouched.
-fn overlay_banner_text(canvas: &mut RgbaImage) {
-    let Some(cfg) = BannerText::from_env() else {
+/// centred within the top outer-border band. No-op when `banner.text` is
+/// unset/blank; on any failure (missing/invalid font) it logs and leaves the
+/// image untouched.
+fn overlay_banner_text(canvas: &mut RgbaImage, banner: &Banner, outer_border: u32) {
+    let Some(text) = banner.text.as_deref().filter(|t| !t.trim().is_empty()) else {
         return;
     };
-    let font = match cfg.load_font() {
+    let font_size = if banner.font_size > 0.0 { banner.font_size } else { 80.0 };
+    let font = match load_banner_font(banner.font.as_deref()) {
         Ok(font) => font,
         Err(e) => {
             eprintln!("skip banner text: {e}");
@@ -179,7 +140,7 @@ fn overlay_banner_text(canvas: &mut RgbaImage) {
         }
     };
 
-    let scale = PxScale::from(cfg.font_size);
+    let scale = PxScale::from(font_size);
     let scaled = font.as_scaled(scale);
 
     // Lay the glyphs out along a provisional baseline (caret advances with
@@ -187,7 +148,7 @@ fn overlay_banner_text(canvas: &mut RgbaImage) {
     let mut outlines = Vec::new();
     let mut caret = 0.0f32;
     let mut prev = None;
-    for c in cfg.text.chars() {
+    for c in text.chars() {
         let id = font.glyph_id(c);
         if let Some(p) = prev {
             caret += scaled.kern(p, id);
@@ -207,7 +168,7 @@ fn overlay_banner_text(canvas: &mut RgbaImage) {
         return; // nothing visible (e.g. all whitespace)
     };
     let canvas_w = canvas.width() as f32;
-    let band_center_y = OUTER_BORDER as f32 / 2.0;
+    let band_center_y = outer_border as f32 / 2.0;
     let offset_x = (canvas_w - (ink.max.x - ink.min.x)) / 2.0 - ink.min.x;
     let offset_y = band_center_y - (ink.max.y - ink.min.y) / 2.0 - ink.min.y;
 
@@ -248,24 +209,15 @@ fn blend_black(px: &mut Rgba<u8>, coverage: f32) {
     px[2] = (px[2] as f32 * inv) as u8;
 }
 
-/// Root directory that session folders live under, both for saving and for the
-/// web gallery. `PHOTOBOOTH_CAPTURES_DIR` (config `captures_dir`), defaulting to
-/// `./captures`.
-pub fn captures_root() -> PathBuf {
-    std::env::var_os("PHOTOBOOTH_CAPTURES_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("captures"))
-}
-
 /// Create a fresh timestamped session directory,
-/// `<captures_root>/photobooth-<ts>/`, where this session's individual shots and
+/// `<captures_dir>/photobooth-<ts>/`, where this session's individual shots and
 /// composite are saved.
-pub fn new_session_dir() -> Result<PathBuf, String> {
+pub fn new_session_dir(captures_dir: &Path) -> Result<PathBuf, String> {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let dir = captures_root().join(format!("photobooth-{ts}"));
+    let dir = captures_dir.join(format!("photobooth-{ts}"));
     std::fs::create_dir_all(&dir).map_err(|e| format!("create session dir: {e}"))?;
     Ok(dir)
 }
@@ -290,6 +242,7 @@ pub fn save_composite(dir: &Path, image: &RgbaImage) -> Result<PathBuf, String> 
 #[cfg(test)]
 mod tests {
     use super::{build, grid_dims};
+    use crate::config::{Banner, Composite};
     use image::{Rgba, RgbaImage};
 
     #[test]
@@ -304,7 +257,9 @@ mod tests {
         // Canvas dimensions should grow with the column/row count for each
         // supported layout, and building must never panic.
         let panel = RgbaImage::from_pixel(1500, 1000, Rgba([0, 0, 0, 255]));
-        let make = |n: usize| build(&vec![panel.clone(); n]);
+        let comp = Composite::default();
+        let banner = Banner::default();
+        let make = |n: usize| build(&vec![panel.clone(); n], &comp, &banner);
 
         let one = make(1);
         let two = make(2);

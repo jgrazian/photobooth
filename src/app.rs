@@ -12,9 +12,8 @@ use egui::{
     TextureOptions, Vec2,
 };
 
-use crate::camera::{self, Cmd, Event, SessionConfig, Status};
+use crate::camera::{self, CameraSettings, Cmd, Event, SessionConfig, Status};
 use crate::qr;
-use crate::server;
 
 /// What the UI is currently showing. Mirrors [`camera::Status`] but adds the
 /// connection lifecycle states the UI owns.
@@ -34,6 +33,10 @@ pub struct PhotoboothApp {
     cmd_tx: Sender<Cmd>,
     evt_rx: Receiver<Event>,
     worker: Option<JoinHandle<()>>,
+    /// Settings handed to each camera worker (kept so "Retry" can respawn one).
+    cam: CameraSettings,
+    /// Base URL the QR codes are built from (`<base>/s/<id>`).
+    base_url: String,
 
     phase: Phase,
     model: Option<String>,
@@ -62,16 +65,18 @@ pub struct PhotoboothApp {
 }
 
 impl PhotoboothApp {
-    pub fn new(cc: &CreationContext<'_>) -> Self {
+    pub fn new(cc: &CreationContext<'_>, base_url: String, cam: CameraSettings) -> Self {
         let egui_ctx = cc.egui_ctx.clone();
         egui_ctx.set_visuals(egui::Visuals::dark());
-        let worker = camera::spawn(egui_ctx.clone());
+        let worker = camera::spawn(egui_ctx.clone(), cam.clone());
         let config = SessionConfig::default();
         Self {
             egui_ctx,
             cmd_tx: worker.cmd_tx,
             evt_rx: worker.evt_rx,
             worker: Some(worker.join),
+            cam,
+            base_url,
             phase: Phase::Connecting,
             model: None,
             error: None,
@@ -93,7 +98,7 @@ impl PhotoboothApp {
     /// try to claim the device again.
     fn reconnect(&mut self) {
         self.shutdown_worker();
-        let worker = camera::spawn(self.egui_ctx.clone());
+        let worker = camera::spawn(self.egui_ctx.clone(), self.cam.clone());
         self.cmd_tx = worker.cmd_tx;
         self.evt_rx = worker.evt_rx;
         self.worker = Some(worker.join);
@@ -135,7 +140,7 @@ impl PhotoboothApp {
         else {
             return;
         };
-        let url = format!("{}/s/{id}", base_url());
+        let url = format!("{}/s/{id}", self.base_url);
         match qr::image(&url) {
             Ok(image) => {
                 self.qr = Some(self.egui_ctx.load_texture("qr", image, TextureOptions::NEAREST));
@@ -655,17 +660,6 @@ fn place_button(ui: &mut egui::Ui, rect: Rect, label: &str, fill: Color32, enabl
         .min_size(rect.size());
     ui.add_enabled_ui(enabled, |ui| ui.put(rect, button).clicked())
         .inner
-}
-
-/// Base URL the QR codes are built from: `PHOTOBOOTH_PUBLIC_URL` (your
-/// Cloudflare tunnel hostname), with any trailing slash trimmed. Falls back to
-/// `http://localhost:<port>` when unset — handy for local testing, but guests'
-/// phones need the real tunnel URL set in config.
-fn base_url() -> String {
-    match std::env::var("PHOTOBOOTH_PUBLIC_URL") {
-        Ok(url) if !url.trim().is_empty() => url.trim().trim_end_matches('/').to_string(),
-        _ => format!("http://localhost:{}", server::http_port()),
-    }
 }
 
 /// Upload (or refresh) a texture in `slot`.

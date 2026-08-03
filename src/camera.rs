@@ -5,6 +5,7 @@
 //! `gphoto2::Task` returned by each call has a blocking [`Task::wait`], which is
 //! all we need here — no async runtime required.
 
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,6 +16,23 @@ use gphoto2::{Camera, Context};
 use image::{RgbaImage, imageops};
 
 use crate::composite;
+use crate::config::{Banner, Composite};
+
+/// Settings the camera worker owns for the life of the process (it runs on its
+/// own thread, so it holds an owned copy rather than borrowing the config).
+#[derive(Clone)]
+pub struct CameraSettings {
+    /// Where finished sessions are saved.
+    pub captures_dir: PathBuf,
+    /// Collage layout geometry.
+    pub composite: Composite,
+    /// Banner overlays applied to the composite.
+    pub banner: Banner,
+    /// Force the Mac webcam instead of probing for a DSLR (dev/testing).
+    pub webcam: bool,
+    /// Dump the gPhoto2 config tree when a DSLR opens.
+    pub debug: bool,
+}
 
 /// Per-session capture settings chosen by the guest via the on-screen config
 /// button: how many shots to take and how long the countdown runs before each.
@@ -95,10 +113,10 @@ pub struct Worker {
 }
 
 /// Spawn the camera worker thread and return a handle to talk to it.
-pub fn spawn(egui_ctx: EguiContext) -> Worker {
+pub fn spawn(egui_ctx: EguiContext, settings: CameraSettings) -> Worker {
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (evt_tx, evt_rx) = mpsc::channel();
-    let join = thread::spawn(move || run(egui_ctx, cmd_rx, evt_tx));
+    let join = thread::spawn(move || run(egui_ctx, settings, cmd_rx, evt_tx));
     Worker {
         cmd_tx,
         evt_rx,
@@ -106,8 +124,8 @@ pub fn spawn(egui_ctx: EguiContext) -> Worker {
     }
 }
 
-fn run(ctx: EguiContext, cmd_rx: Receiver<Cmd>, tx: Sender<Event>) {
-    let mut source = match open_source() {
+fn run(ctx: EguiContext, settings: CameraSettings, cmd_rx: Receiver<Cmd>, tx: Sender<Event>) {
+    let mut source = match open_source(settings.webcam, settings.debug) {
         Ok(s) => s,
         Err(e) => return fail(&ctx, &tx, e),
     };
@@ -126,7 +144,7 @@ fn run(ctx: EguiContext, cmd_rx: Receiver<Cmd>, tx: Sender<Event>) {
     loop {
         match cmd_rx.try_recv() {
             Ok(Cmd::Start(cfg)) => {
-                run_session(&ctx, source.as_mut(), &tx, cfg);
+                run_session(&ctx, source.as_mut(), &tx, cfg, &settings);
                 streaming = false;
             }
             Ok(Cmd::Quit) | Err(TryRecvError::Disconnected) => return,
@@ -166,12 +184,11 @@ trait CameraSource {
 }
 
 /// Open a capture source. Prefers the real DSLR via gphoto2; if none is present
-/// (or `PHOTOBOOTH_WEBCAM` is set) it falls back to the Mac webcam so the booth
-/// can be exercised for testing without a camera attached.
-fn open_source() -> Result<Box<dyn CameraSource>, String> {
-    let force_webcam = std::env::var_os("PHOTOBOOTH_WEBCAM").is_some();
+/// (or `force_webcam` is set) it falls back to the Mac webcam so the booth can
+/// be exercised for testing without a camera attached.
+fn open_source(force_webcam: bool, debug: bool) -> Result<Box<dyn CameraSource>, String> {
     if !force_webcam {
-        match GphotoSource::open() {
+        match GphotoSource::open(debug) {
             Ok(s) => return Ok(Box::new(s)),
             Err(e) => eprintln!("[camera] {e}; falling back to webcam"),
         }
@@ -194,7 +211,7 @@ struct GphotoSource {
 }
 
 impl GphotoSource {
-    fn open() -> Result<Self, String> {
+    fn open(debug: bool) -> Result<Self, String> {
         let context =
             Context::new().map_err(|e| format!("Failed to initialise gphoto2: {e}"))?;
         let camera = context
@@ -207,7 +224,7 @@ impl GphotoSource {
         // frame. Capturing to internal RAM also skips the (slow) SD-card write.
         // All best-effort — unsupported keys are simply ignored.
         configure_for_speed(&camera);
-        log_config_tree(&camera);
+        log_config_tree(&camera, debug);
 
         Ok(Self { context, camera })
     }
@@ -326,12 +343,13 @@ fn run_session(
     source: &mut dyn CameraSource,
     tx: &Sender<Event>,
     cfg: SessionConfig,
+    settings: &CameraSettings,
 ) {
     let mut shots: Vec<RgbaImage> = Vec::with_capacity(cfg.shots);
 
     // Per-session folder for the individual shots and the composite. Best-effort:
     // if it can't be created we still run the booth, just without saving.
-    let session_dir = match composite::new_session_dir() {
+    let session_dir = match composite::new_session_dir(&settings.captures_dir) {
         Ok(dir) => Some(dir),
         Err(e) => {
             eprintln!("[save] {e}");
@@ -407,7 +425,7 @@ fn run_session(
     let _ = tx.send(Event::Status(Status::Compositing));
     ctx.request_repaint();
 
-    let grid = composite::build(&shots);
+    let grid = composite::build(&shots, &settings.composite, &settings.banner);
     let saved = session_dir.as_ref().and_then(|dir| {
         match composite::save_composite(dir, &grid) {
             Ok(path) => Some(path.display().to_string()),
@@ -463,7 +481,7 @@ fn autofocus(camera: &Camera) -> bool {
         Err(e) => {
             eprintln!(
                 "[af] no 'autofocusdrive' config on this camera ({e}). \
-                 Run with PHOTOBOOTH_DEBUG=1 to list the real key names."
+                 Set `debug: true` in the config to list the real key names."
             );
             return false;
         }
@@ -494,10 +512,10 @@ fn log_radio_value(camera: &Camera, key: &str) {
     }
 }
 
-/// Dump every config key the camera exposes, when `PHOTOBOOTH_DEBUG` is set.
-/// Use it to find the exact key names (autofocus, quality, …) for a given body.
-fn log_config_tree(camera: &Camera) {
-    if std::env::var_os("PHOTOBOOTH_DEBUG").is_none() {
+/// Dump every config key the camera exposes, when `debug` (config `debug`) is
+/// set. Use it to find the exact key names (autofocus, quality, …) for a body.
+fn log_config_tree(camera: &Camera, debug: bool) {
+    if !debug {
         return;
     }
     match camera.config().wait() {

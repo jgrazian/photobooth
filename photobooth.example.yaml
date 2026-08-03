@@ -2,11 +2,9 @@
 # the working directory, or point at any file with `--config <FILE>` / `-c`) and
 # edit.
 #
-# This is an alternative to the launch-time environment variables — every key
-# below maps to one. A real environment variable always wins over the file, so
-# you can override a single value on the command line without editing this file.
-# Omit any key to fall back to its built-in default; delete the sections you
-# don't use.
+# This file is the single source of configuration — there are no environment
+# variables. Omit any key to fall back to its built-in default; delete the
+# sections you don't use. Unknown keys are rejected so typos surface loudly.
 
 # Finished photos are delivered by QR code: when a session completes, the booth
 # shows a QR that opens a mobile web page where guests download their collage and
@@ -33,9 +31,20 @@ fullscreen: true
 # Print the camera's full gPhoto2 config tree at startup.
 debug: false
 
+# Skip the DSLR probe and use the Mac's built-in webcam (macOS dev/testing only).
+webcam: false
+
+# Collage layout geometry, in pixels of the final image. Defaults shown.
+composite:
+  panel_width: 1000            # width each shot is scaled to in the grid
+  inner_border: 24             # gap between adjacent photos
+  outer_border: 100            # border around the edge (the caption sits here)
+  banner_box: 400              # box the banner graphic is scaled to fit
+  background: [250, 250, 250]  # RGB "paper" colour behind the photos
+
 # Optional banner overlays on the composite. Both parts are off by default.
 banner:
   # image: /path/to/banner.png # graphic overlaid bottom-left (omitted ⇒ none)
   text: "Joey's Wedding"       # caption across the top border (blank/omitted ⇒ none)
-  font_size: 48                # pixel size
+  font_size: 80                # pixel size
   # font: /path/to/font.ttf    # defaults to the bundled Tangerine-Regular.ttf

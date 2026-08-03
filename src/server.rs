@@ -6,196 +6,282 @@
 //! collage made at the party.
 //!
 //! The booth *is* the web server: this module runs a blocking [`tiny_http`]
-//! server on a background thread and serves straight off the `captures/`
-//! directory that `composite.rs` writes into — no shared state with the UI
-//! thread. Expose it to the internet with a Cloudflare tunnel pointed at the
-//! local port (see the README); `public_url` in the config must match the
-//! tunnel hostname so the QR codes resolve.
+//! server and serves straight off the captures directory that `composite.rs`
+//! writes into — no shared state with the UI thread. A small pool of worker
+//! threads all `recv()` on the shared server so a crowd scanning at once doesn't
+//! serialise behind one connection, and gallery thumbnails are generated once
+//! and cached in memory so the index page stays light. Expose it to the internet
+//! with a Cloudflare tunnel pointed at the local port (see the README).
 //!
 //! Routes:
 //!   * `GET /`               — gallery index (every session, newest first)
 //!   * `GET /s/<id>`         — one session: collage + individual shots
-//!   * `GET /img/<id>/<f>`   — image bytes, shown inline
+//!   * `GET /img/<id>/<f>`   — full-resolution image bytes, shown inline
+//!   * `GET /thumb/<id>/<f>` — a small cached thumbnail, for the grids
 //!   * `GET /dl/<id>/<f>`    — image bytes as a download (attachment)
 //!
 //! `<id>` and `<f>` are whitelisted (`photobooth-<digits>` and
-//! `composite.jpg` / `shot-<n>.jpg`), so no request can escape `captures/`.
+//! `composite.jpg` / `shot-<n>.jpg`), so no request can escape the captures dir.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Cursor;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
+use image::imageops::FilterType;
 use tiny_http::{Header, Method, Request, Response, Server};
 
 /// The response type every handler returns (both HTML and image bodies fit).
 type Resp = Response<Cursor<Vec<u8>>>;
 
-/// Capture root — the same directory `composite.rs` saves sessions to
-/// (`PHOTOBOOTH_CAPTURES_DIR`, default `./captures`).
-fn captures_dir() -> PathBuf {
-    crate::composite::captures_root()
-}
+/// Longest side of a generated gallery thumbnail, in pixels.
+const THUMB_MAX: u32 = 480;
+/// Upper bound on the request-serving thread pool.
+const MAX_WORKERS: usize = 8;
 
-/// Port the gallery listens on. `PHOTOBOOTH_HTTP_PORT` (config `http_port`),
-/// defaulting to 8080 — point the Cloudflare tunnel at this.
-pub const DEFAULT_PORT: u16 = 8080;
-
-pub fn http_port() -> u16 {
-    std::env::var("PHOTOBOOTH_HTTP_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_PORT)
-}
-
-/// Start the HTTP server on `port` on a background daemon thread. Binding
-/// failures are logged (they don't take the booth down — the app still captures
-/// photos, they just aren't web-served).
-pub fn spawn(port: u16) {
+/// Start the gallery web server on `port`, serving from `captures_dir`, on
+/// background threads. Binding failures are logged (they don't take the booth
+/// down — the app still captures photos, they just aren't web-served).
+pub fn spawn(port: u16, captures_dir: PathBuf) {
     thread::spawn(move || {
         let addr = format!("0.0.0.0:{port}");
         let server = match Server::http(&addr) {
-            Ok(s) => s,
+            Ok(s) => Arc::new(s),
             Err(e) => {
                 eprintln!("[server] could not bind {addr}: {e}");
                 return;
             }
         };
-        eprintln!("[server] gallery listening on http://{addr}");
-        loop {
-            match server.recv() {
-                Ok(request) => handle(request),
-                Err(e) => {
-                    eprintln!("[server] recv error: {e}");
-                    break;
+        let gallery = Arc::new(Gallery::new(captures_dir));
+        let workers = worker_count();
+        eprintln!("[server] gallery listening on http://{addr} ({workers} workers)");
+
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            let server = Arc::clone(&server);
+            let gallery = Arc::clone(&gallery);
+            handles.push(thread::spawn(move || {
+                // tiny_http's Server is Sync, so every worker can block in recv()
+                // on the shared listener; the OS hands each connection to one.
+                loop {
+                    match server.recv() {
+                        Ok(request) => gallery.handle(request),
+                        Err(e) => {
+                            eprintln!("[server] recv error: {e}");
+                            break;
+                        }
+                    }
                 }
-            }
+            }));
+        }
+        for h in handles {
+            let _ = h.join();
         }
     });
 }
 
-/// Route one request and send the response.
-fn handle(request: Request) {
-    let resp = route(request.method(), request.url());
-    let _ = request.respond(resp);
+/// Size the pool to the machine, within [2, MAX_WORKERS].
+fn worker_count() -> usize {
+    thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, MAX_WORKERS)
 }
 
-/// Map an (method, url) pair to a response.
-fn route(method: &Method, url: &str) -> Resp {
-    if *method != Method::Get {
-        return text(405, "Method not allowed");
-    }
-    // Drop any query string, then split into non-empty path segments.
-    let path = url.split('?').next().unwrap_or("");
-    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    match segs.as_slice() {
-        [] => gallery_page(),
-        ["s", id] => session_page(id),
-        ["img", id, file] => serve_image(id, file, false),
-        ["dl", id, file] => serve_image(id, file, true),
-        _ => text(404, "Not found"),
-    }
+/// Serves the gallery off `dir`, with an in-memory thumbnail cache. Shared
+/// across all worker threads behind an `Arc`.
+struct Gallery {
+    dir: PathBuf,
+    /// `"<id>/<file>"` → encoded thumbnail JPEG. Generated lazily, once per
+    /// process; images never change once written, so entries never invalidate.
+    thumbs: Mutex<HashMap<String, Arc<Vec<u8>>>>,
 }
 
-// --- Pages -----------------------------------------------------------------
+impl Gallery {
+    fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            thumbs: Mutex::new(HashMap::new()),
+        }
+    }
 
-/// The gallery index: a thumbnail grid of every session's collage, newest first.
-fn gallery_page() -> Resp {
-    let ids = session_ids();
-    let content = if ids.is_empty() {
-        "<p class=\"empty\">No photos yet — strike a pose at the booth!</p>".to_string()
-    } else {
-        let cards: String = ids
-            .iter()
-            .map(|id| {
-                format!(
-                    "<a class=\"card\" href=\"/s/{id}\">\
-                       <img loading=\"lazy\" src=\"/img/{id}/composite.jpg\" alt=\"collage\">\
-                     </a>"
-                )
-            })
+    /// Route one request and send the response.
+    fn handle(&self, request: Request) {
+        let resp = self.route(request.method(), request.url());
+        let _ = request.respond(resp);
+    }
+
+    /// Map a (method, url) pair to a response.
+    fn route(&self, method: &Method, url: &str) -> Resp {
+        if *method != Method::Get {
+            return text(405, "Method not allowed");
+        }
+        // Drop any query string, then split into non-empty path segments.
+        let path = url.split('?').next().unwrap_or("");
+        let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        match segs.as_slice() {
+            [] => self.gallery_page(),
+            ["s", id] => self.session_page(id),
+            ["img", id, file] => self.serve_image(id, file, false),
+            ["dl", id, file] => self.serve_image(id, file, true),
+            ["thumb", id, file] => self.serve_thumb(id, file),
+            _ => text(404, "Not found"),
+        }
+    }
+
+    // --- Pages -------------------------------------------------------------
+
+    /// The gallery index: a thumbnail grid of every session's collage, newest
+    /// first.
+    fn gallery_page(&self) -> Resp {
+        let ids = self.session_ids();
+        let content = if ids.is_empty() {
+            "<p class=\"empty\">No photos yet — strike a pose at the booth!</p>".to_string()
+        } else {
+            let cards: String = ids
+                .iter()
+                .map(|id| {
+                    format!(
+                        "<a class=\"card\" href=\"/s/{id}\">\
+                           <img loading=\"lazy\" src=\"/thumb/{id}/composite.jpg\" alt=\"collage\">\
+                         </a>"
+                    )
+                })
+                .collect();
+            let n = ids.len();
+            format!(
+                "<p class=\"sub\">{n} collage{} from the party</p><div class=\"grid\">{cards}</div>",
+                if n == 1 { "" } else { "s" }
+            )
+        };
+        html(&page("Photo Booth Gallery", "Photo Booth", &content))
+    }
+
+    /// One session: the collage large with a download button, then the
+    /// individual shots (each a download link).
+    fn session_page(&self, id: &str) -> Resp {
+        if !valid_id(id) || !self.dir.join(id).join("composite.jpg").is_file() {
+            return text(404, "Not found");
+        }
+
+        let shots = self.session_shots(id);
+        let shots_section = if shots.is_empty() {
+            String::new()
+        } else {
+            let items: String = shots
+                .iter()
+                .map(|f| {
+                    format!(
+                        "<a class=\"shot\" href=\"/dl/{id}/{f}\">\
+                           <img loading=\"lazy\" src=\"/thumb/{id}/{f}\" alt=\"photo\">\
+                         </a>"
+                    )
+                })
+                .collect();
+            format!(
+                "<h2>Individual photos</h2>\
+                 <p class=\"sub\">Tap any photo to download it.</p>\
+                 <div class=\"grid shots\">{items}</div>"
+            )
+        };
+
+        let content = format!(
+            "<p><a class=\"back\" href=\"/\">← All photos</a></p>\
+             <div class=\"hero\"><img src=\"/img/{id}/composite.jpg\" alt=\"your collage\"></div>\
+             <div class=\"actions\"><a class=\"btn\" href=\"/dl/{id}/composite.jpg\">⬇ Download collage</a></div>\
+             {shots_section}"
+        );
+        html(&page("Your Photos", "Your Photos", &content))
+    }
+
+    // --- Image serving -----------------------------------------------------
+
+    /// Serve `<dir>/<id>/<file>` as JPEG. When `download` is set, mark it as an
+    /// attachment with a friendly filename so phones save rather than preview it.
+    fn serve_image(&self, id: &str, file: &str, download: bool) -> Resp {
+        if !valid_id(id) || !valid_file(file) {
+            return text(404, "Not found");
+        }
+        let Ok(bytes) = fs::read(self.dir.join(id).join(file)) else {
+            return text(404, "Not found");
+        };
+        let mut resp = Response::from_data(bytes)
+            .with_header(header("Content-Type", "image/jpeg"))
+            .with_header(immutable());
+        if download {
+            let name = download_name(id, file);
+            resp = resp.with_header(header(
+                "Content-Disposition",
+                &format!("attachment; filename=\"{name}\""),
+            ));
+        }
+        resp
+    }
+
+    /// Serve a small cached thumbnail of `<id>/<file>` for the grids.
+    fn serve_thumb(&self, id: &str, file: &str) -> Resp {
+        if !valid_id(id) || !valid_file(file) {
+            return text(404, "Not found");
+        }
+        match self.thumbnail(id, file) {
+            Some(bytes) => Response::from_data((*bytes).clone())
+                .with_header(header("Content-Type", "image/jpeg"))
+                .with_header(immutable()),
+            None => text(404, "Not found"),
+        }
+    }
+
+    /// Return the cached thumbnail JPEG for `<id>/<file>`, generating and
+    /// caching it on first request. `None` if the source can't be read/decoded.
+    fn thumbnail(&self, id: &str, file: &str) -> Option<Arc<Vec<u8>>> {
+        let key = format!("{id}/{file}");
+        if let Some(hit) = self.thumbs.lock().unwrap().get(&key) {
+            return Some(Arc::clone(hit));
+        }
+        let img = image::open(self.dir.join(id).join(file)).ok()?;
+        let thumb = img
+            .resize(THUMB_MAX, THUMB_MAX, FilterType::Triangle)
+            .to_rgb8();
+        let mut buf = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 80)
+            .encode_image(&thumb)
+            .ok()?;
+        let arc = Arc::new(buf);
+        self.thumbs.lock().unwrap().insert(key, Arc::clone(&arc));
+        Some(arc)
+    }
+
+    // --- captures/ scanning ------------------------------------------------
+
+    /// All session ids that have a finished collage, newest first.
+    fn session_ids(&self) -> Vec<String> {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let names = entries
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| self.dir.join(name).join("composite.jpg").is_file())
             .collect();
-        let n = ids.len();
-        format!(
-            "<p class=\"sub\">{n} collage{} from the party</p><div class=\"grid\">{cards}</div>",
-            if n == 1 { "" } else { "s" }
-        )
-    };
-    html(&page("Photo Booth Gallery", "Photo Booth", &content))
-}
-
-/// One session: the collage large with a download button, then the individual
-/// shots (each a download link).
-fn session_page(id: &str) -> Resp {
-    if !valid_id(id) || !captures_dir().join(id).join("composite.jpg").is_file() {
-        return text(404, "Not found");
+        order_newest_first(names)
     }
 
-    let shots = session_shots(id);
-    let shots_section = if shots.is_empty() {
-        String::new()
-    } else {
-        let items: String = shots
-            .iter()
-            .map(|f| {
-                format!(
-                    "<a class=\"shot\" href=\"/dl/{id}/{f}\">\
-                       <img loading=\"lazy\" src=\"/img/{id}/{f}\" alt=\"photo\">\
-                     </a>"
-                )
-            })
+    /// The `shot-<n>.jpg` files for a session, in shot order.
+    fn session_shots(&self, id: &str) -> Vec<String> {
+        let Ok(entries) = fs::read_dir(self.dir.join(id)) else {
+            return Vec::new();
+        };
+        let mut shots: Vec<(u32, String)> = entries
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter_map(|name| shot_index(&name).map(|i| (i, name)))
             .collect();
-        format!(
-            "<h2>Individual photos</h2>\
-             <p class=\"sub\">Tap any photo to download it.</p>\
-             <div class=\"grid shots\">{items}</div>"
-        )
-    };
-
-    let content = format!(
-        "<p><a class=\"back\" href=\"/\">← All photos</a></p>\
-         <div class=\"hero\"><img src=\"/img/{id}/composite.jpg\" alt=\"your collage\"></div>\
-         <div class=\"actions\"><a class=\"btn\" href=\"/dl/{id}/composite.jpg\">⬇ Download collage</a></div>\
-         {shots_section}"
-    );
-    html(&page("Your Photos", "Your Photos", &content))
-}
-
-/// Serve `captures/<id>/<file>` as JPEG. When `download` is set, mark it as an
-/// attachment with a friendly filename so phones save rather than preview it.
-fn serve_image(id: &str, file: &str, download: bool) -> Resp {
-    if !valid_id(id) || !valid_file(file) {
-        return text(404, "Not found");
+        shots.sort_by_key(|(i, _)| *i);
+        shots.into_iter().map(|(_, n)| n).collect()
     }
-    let path = captures_dir().join(id).join(file);
-    let Ok(bytes) = fs::read(&path) else {
-        return text(404, "Not found");
-    };
-    let mut resp = Response::from_data(bytes).with_header(header("Content-Type", "image/jpeg"));
-    if download {
-        let name = download_name(id, file);
-        resp = resp.with_header(header(
-            "Content-Disposition",
-            &format!("attachment; filename=\"{name}\""),
-        ));
-    }
-    resp
-}
-
-// --- captures/ scanning ----------------------------------------------------
-
-/// All session ids that have a finished collage, newest first.
-fn session_ids() -> Vec<String> {
-    let Ok(entries) = fs::read_dir(captures_dir()) else {
-        return Vec::new();
-    };
-    let names = entries
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|name| captures_dir().join(name).join("composite.jpg").is_file())
-        .collect();
-    order_newest_first(names)
 }
 
 /// Keep only valid session names and sort them by timestamp, newest first.
@@ -206,20 +292,6 @@ fn order_newest_first(names: Vec<String>) -> Vec<String> {
         .collect();
     valid.sort_by(|a, b| b.0.cmp(&a.0));
     valid.into_iter().map(|(_, n)| n).collect()
-}
-
-/// The `shot-<n>.jpg` files for a session, in shot order.
-fn session_shots(id: &str) -> Vec<String> {
-    let Ok(entries) = fs::read_dir(captures_dir().join(id)) else {
-        return Vec::new();
-    };
-    let mut shots: Vec<(u32, String)> = entries
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter_map(|name| shot_index(&name).map(|i| (i, name)))
-        .collect();
-    shots.sort_by_key(|(i, _)| *i);
-    shots.into_iter().map(|(_, n)| n).collect()
 }
 
 // --- Validation (also the path-traversal guard) ----------------------------
@@ -245,7 +317,10 @@ fn valid_file(file: &str) -> bool {
 
 /// The `<n>` in `shot-<n>.jpg`, if `file` is one.
 fn shot_index(file: &str) -> Option<u32> {
-    file.strip_prefix("shot-")?.strip_suffix(".jpg")?.parse().ok()
+    file.strip_prefix("shot-")?
+        .strip_suffix(".jpg")?
+        .parse()
+        .ok()
 }
 
 /// Friendly download filename: `<id>.jpg` for the collage, `<id>-shot-<n>.jpg`
@@ -265,9 +340,17 @@ fn header(key: &str, value: &str) -> Header {
     Header::from_bytes(key.as_bytes(), value.as_bytes()).expect("valid header")
 }
 
+/// Long-lived cache header for images: a session id is unique and its files
+/// never change, so guests' phones can cache them forever.
+fn immutable() -> Header {
+    header("Cache-Control", "public, max-age=31536000, immutable")
+}
+
 fn html(body: &str) -> Resp {
     Response::from_data(body.as_bytes().to_vec())
         .with_header(header("Content-Type", "text/html; charset=utf-8"))
+        // The gallery gains sessions over the event, so pages aren't cacheable.
+        .with_header(header("Cache-Control", "no-cache"))
 }
 
 fn text(status: u16, body: &str) -> Resp {
@@ -282,6 +365,7 @@ fn page(title: &str, heading: &str, content: &str) -> String {
         "<!doctype html><html lang=\"en\"><head>\
 <meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+<meta name=\"robots\" content=\"noindex, nofollow\">\
 <title>{title}</title>\
 <style>{CSS}</style>\
 </head><body>\
@@ -348,12 +432,21 @@ mod tests {
             "photobooth-300".into(),
             "photobooth-200".into(),
         ]);
-        assert_eq!(got, vec!["photobooth-300", "photobooth-200", "photobooth-100"]);
+        assert_eq!(
+            got,
+            vec!["photobooth-300", "photobooth-200", "photobooth-100"]
+        );
     }
 
     #[test]
     fn download_names_are_friendly() {
-        assert_eq!(download_name("photobooth-7", "composite.jpg"), "photobooth-7.jpg");
-        assert_eq!(download_name("photobooth-7", "shot-2.jpg"), "photobooth-7-shot-2.jpg");
+        assert_eq!(
+            download_name("photobooth-7", "composite.jpg"),
+            "photobooth-7.jpg"
+        );
+        assert_eq!(
+            download_name("photobooth-7", "shot-2.jpg"),
+            "photobooth-7-shot-2.jpg"
+        );
     }
 }

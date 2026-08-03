@@ -5,7 +5,8 @@ camera: live preview, a 3-2-1 countdown, four shots, then a 2×2 composite the g
 downloads by **scanning a QR code**.
 
 Built with [`gphoto2`](https://crates.io/crates/gphoto2),
-[`egui`](https://github.com/emilk/egui)/`eframe`, `image`, `tiny_http`, and `qrcode`.
+[`egui`](https://github.com/emilk/egui)/`eframe`, `image`, `tiny_http`, `qrcode`,
+and `clap`.
 
 ## Flow
 
@@ -54,10 +55,10 @@ For a stable hostname at a real event, use a
 with your own domain instead. Either way the app doesn't manage `cloudflared` —
 run it separately and point `public_url` at whatever hostname it gives you.
 
-| Variable                | Default                  | Purpose                                             |
-| ----------------------- | ------------------------ | --------------------------------------------------- |
-| `PHOTOBOOTH_PUBLIC_URL` | `http://localhost:<port>`| Base URL the QR codes point at — your tunnel hostname. |
-| `PHOTOBOOTH_HTTP_PORT`  | `8080`                   | Port the gallery server listens on (aim the tunnel here). |
+| Config key   | Default                   | Purpose                                             |
+| ------------ | ------------------------- | --------------------------------------------------- |
+| `public_url` | `http://localhost:<port>` | Base URL the QR codes point at — your tunnel hostname. Leave it unset and the app warns at startup (QR codes would point at localhost, which phones can't reach). |
+| `http_port`  | `8080`                    | Port the gallery server listens on (aim the tunnel here). |
 
 ## Requirements
 
@@ -74,38 +75,37 @@ run it separately and point `public_url` at whatever hostname it gives you.
 
 ## Configuration
 
-Everything is configured with the launch-time environment variables documented
-throughout this README. As an alternative, you can put the same settings in a
-**`photobooth.yaml`** file — handy for a permanent booth install where you don't
-want a long env-var launch line.
-
-The app loads `photobooth.yaml` from the current directory automatically, or you
-can point at any file with `--config`/`-c`:
+All configuration lives in a single **`photobooth.yaml`** file — there are no
+environment variables. The app loads `photobooth.yaml` from the current
+directory automatically, or you can point at any file with `--config`/`-c`:
 
 ```sh
 cargo run --release -- --config /etc/photobooth/photobooth.yaml
 ```
 
 Copy [`photobooth.example.yaml`](photobooth.example.yaml) to `photobooth.yaml`
-and edit it. Each key maps to one environment variable; omit a key to keep its
-default. A missing default file is fine (env-only launches keep working), but a
-file you name explicitly that doesn't exist is flagged; an invalid file or an
-unknown key is reported at startup so typos don't pass silently.
-
-**Precedence:** a real environment variable always beats the file, which beats
-the built-in default — so you can override a single value on the command line
-(e.g. `PHOTOBOOTH_PUBLIC_URL=https://booth.example.com cargo run`) without
-touching the file.
+and edit it. Omit any key to keep its default. A missing default file is fine
+(built-in defaults are used); a file you name explicitly that doesn't exist is a
+hard error, as is an invalid file or an unknown key — so typos surface loudly
+instead of being ignored.
 
 ```yaml
 public_url: https://booth.example.com   # your Cloudflare tunnel hostname
 http_port: 8080
 captures_dir: ./captures                # where sessions are saved + served
 fullscreen: true
+debug: false                            # dump the gPhoto2 config tree at startup
+webcam: false                           # force the Mac webcam (dev/testing)
+composite:
+  panel_width: 1000                     # per-shot width in the grid (pixels)
+  inner_border: 24                      # gap between photos
+  outer_border: 100                     # edge border (holds the caption)
+  banner_box: 400                       # box the banner graphic fits in
+  background: [250, 250, 250]           # RGB "paper" colour
 banner:
   image: /path/to/banner.png            # graphic on the collage (omitted ⇒ none)
   text: "Joey's Wedding"                # top-border caption (omitted ⇒ none)
-  font_size: 48
+  font_size: 80
 ```
 
 ## Running
@@ -114,17 +114,21 @@ banner:
 cargo run --release
 ```
 
-With the public URL set (so QR codes resolve on guests' phones), alongside a
-Cloudflare tunnel pointed at the same port:
+For an event, set `public_url` in `photobooth.yaml` (so QR codes resolve on
+guests' phones) and run a Cloudflare tunnel pointed at the same port alongside
+the booth:
 
 ```sh
 # terminal 1 — the booth
-PHOTOBOOTH_PUBLIC_URL=https://booth.example.com cargo run --release
+cargo run --release
 # terminal 2 — the tunnel
 cloudflared tunnel --url http://localhost:8080
 ```
 
-Set `PHOTOBOOTH_DEBUG=1` to print the camera's full gPhoto2 config tree at
+If `public_url` is unset the booth still runs, but it warns at startup that QR
+codes point at localhost (which guests can't reach).
+
+Set `debug: true` to print the camera's full gPhoto2 config tree at
 startup (useful for finding capture/autofocus key names on a given body).
 
 ### Webcam fallback (testing)
@@ -133,27 +137,39 @@ If no DSLR is detected at startup, the app falls back to the Mac's built-in
 webcam (via AVFoundation) so you can exercise the full flow — preview,
 countdown, capture, composite, QR — without a camera attached. macOS will
 prompt once for camera access; grant it to the terminal you launched from. Set
-`PHOTOBOOTH_WEBCAM=1` to skip the DSLR probe and use the webcam directly. The
-fallback is macOS-only and intended for development, not the real booth.
+`webcam: true` in the config to skip the DSLR probe and use the webcam directly.
+The fallback is macOS-only and intended for development, not the real booth.
 
 ## Composite layout
 
-The finished image is a 2×2 grid on an off-white card with a white border
-(the outer border is wider than the gaps between photos). Two optional banner
-overlays — both off by default — can be layered on top:
+The finished image is a grid of the shots on a solid card with a white border.
+The geometry is set under the `composite` key (all lengths in pixels of the
+final image):
 
-| Variable                      | What it does                                       |
-| ----------------------------- | -------------------------------------------------- |
-| `PHOTOBOOTH_BANNER_IMAGE`     | path to a graphic overlaid on the bottom-left (unset ⇒ no banner graphic) |
-| `PHOTOBOOTH_BANNER_TEXT`      | caption text, in black, centred along the top border (unset/blank ⇒ no caption) |
-| `PHOTOBOOTH_BANNER_FONT_SIZE` | caption pixel size (default `48`)                  |
-| `PHOTOBOOTH_BANNER_FONT`      | path to a `.ttf`/`.otf` font (default: bundled `assets/Tangerine-Regular.ttf`) |
+| `composite.` key | Default           | What it does                                      |
+| ---------------- | ----------------- | ------------------------------------------------- |
+| `panel_width`    | `1000`            | width each shot is scaled to in the grid          |
+| `inner_border`   | `24`              | gap between adjacent photos                        |
+| `outer_border`   | `100`             | border around the edge (the caption sits here)    |
+| `banner_box`     | `400`             | box the banner graphic is scaled to fit           |
+| `background`     | `[250, 250, 250]` | RGB "paper" colour behind the photos              |
+
+Two optional banner overlays — both off by default — can be layered on top,
+under the `banner` key:
+
+| `banner.` key | What it does                                                       |
+| ------------- | ------------------------------------------------------------------ |
+| `image`       | path to a graphic overlaid on the bottom-left (omitted ⇒ no banner graphic) |
+| `text`        | caption text, in black, centred along the top border (omitted/blank ⇒ no caption) |
+| `font_size`   | caption pixel size (default `80`)                                  |
+| `font`        | path to a `.ttf`/`.otf` font (default: bundled `assets/Tangerine-Regular.ttf`) |
 
 To preview the layout without a camera, render a template — black boxes in
-place of the four photos — to `./composite-template.jpg`:
+place of the photos — to `./composite-template.jpg` (reads `composite` and
+`banner` from your `photobooth.yaml`):
 
 ```sh
-PHOTOBOOTH_BANNER_TEXT="Joey's Wedding" cargo run -- --template
+cargo run -- --template
 ```
 
 ## Notes
