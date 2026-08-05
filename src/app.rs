@@ -415,23 +415,47 @@ impl PhotoboothApp {
         );
     }
 
-    /// QR-code card overlaid on the finished composite (bottom-right corner):
-    /// a "scan me" prompt, the QR image, and the URL as a fallback. Guests scan
-    /// it to reach their download page served by `server.rs`.
+    /// QR-code card overlaid on the finished composite (bottom-left corner,
+    /// spilling down over the control bar): a "scan me" prompt, the QR image,
+    /// and the URL as a fallback. Guests scan it to reach their download page
+    /// served by `server.rs`.
     fn draw_qr_panel(&self, ui: &mut egui::Ui, image_rect: Rect) {
         let Some(qr) = &self.qr else { return };
 
-        let pad = 18.0;
-        let title_h = 24.0;
-        let url_h = 18.0;
-        let card_w = (image_rect.width() * 0.34).clamp(220.0, 360.0);
+        let pad = 14.0;
+        let title_h = 20.0;
+        // Scale to the window's smaller edge so the card stays proportionate on
+        // a tiny (~600px) screen instead of dwarfing the photo.
+        let short_edge = image_rect.width().min(image_rect.height() + BAR_H);
+        let card_w = (short_edge * 0.26).clamp(150.0, 280.0);
         let qr_side = card_w - pad * 2.0;
-        let card_h = pad + title_h + 10.0 + qr_side + 8.0 + url_h + pad;
-        let margin = 24.0;
+
+        // Pre-lay-out the URL (scheme stripped) wrapped to the card width so a
+        // long host/id folds onto multiple lines instead of overflowing; the
+        // card then grows to fit however many lines it takes.
+        let url_galley = self.download_url.as_ref().map(|url| {
+            let text = url
+                .strip_prefix("https://")
+                .or_else(|| url.strip_prefix("http://"))
+                .unwrap_or(url);
+            ui.painter().layout(
+                text.to_owned(),
+                FontId::proportional(12.0),
+                Color32::from_gray(160),
+                card_w - pad * 2.0,
+            )
+        });
+        let url_h = url_galley.as_ref().map_or(0.0, |g| g.size().y);
+
+        let card_h = pad + title_h + 8.0 + qr_side + 6.0 + url_h + pad;
+        let margin = 18.0;
+        // Anchor to the bottom-left, dropping the card down over the black
+        // control bar (its button is centred, so nothing collides).
+        let window_bottom = image_rect.max.y + BAR_H;
         let card = Rect::from_min_size(
             Pos2::new(
-                image_rect.max.x - margin - card_w,
-                image_rect.max.y - margin - card_h,
+                image_rect.min.x + margin,
+                window_bottom - margin - card_h,
             ),
             Vec2::new(card_w, card_h),
         );
@@ -454,7 +478,7 @@ impl PhotoboothApp {
         );
 
         let qr_rect = Rect::from_min_size(
-            Pos2::new(card.center().x - qr_side / 2.0, card.min.y + pad + title_h + 10.0),
+            Pos2::new(card.center().x - qr_side / 2.0, card.min.y + pad + title_h + 8.0),
             Vec2::splat(qr_side),
         );
         // Small white margin behind the code so the quiet zone reads on the dark card.
@@ -462,14 +486,10 @@ impl PhotoboothApp {
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         ui.painter().image(qr.id(), qr_rect, uv, Color32::WHITE);
 
-        if let Some(url) = &self.download_url {
-            ui.painter().text(
-                Pos2::new(card.center().x, card.max.y - pad),
-                Align2::CENTER_BOTTOM,
-                url,
-                FontId::proportional(12.0),
-                Color32::from_gray(160),
-            );
+        if let Some(galley) = url_galley {
+            let size = galley.size();
+            let pos = Pos2::new(card.center().x - size.x / 2.0, card.max.y - pad - size.y);
+            ui.painter().galley(pos, galley, Color32::from_gray(160));
         }
     }
 

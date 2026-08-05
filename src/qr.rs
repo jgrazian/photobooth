@@ -10,7 +10,7 @@ use qrcode::{Color, QrCode};
 
 /// Blank modules to leave around the code so scanners lock on. Four is the
 /// standard minimum quiet zone.
-const QUIET: usize = 4;
+const QUIET: usize = 2;
 /// Pixels per QR module. Big enough that the on-screen code scans from a phone
 /// held at arm's length; the UI scales the texture to fit its panel anyway.
 const SCALE: usize = 8;
