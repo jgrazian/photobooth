@@ -423,11 +423,21 @@ impl PhotoboothApp {
         let Some(qr) = &self.qr else { return };
 
         let pad = 14.0;
-        let title_h = 20.0;
+        // Lay the title out up front so the card can be widened to fit it — the
+        // prompt must never clip, even when the base width lands small.
+        let title_galley = ui.painter().layout_no_wrap(
+            "Scan to get your photos".to_owned(),
+            FontId::proportional(18.0),
+            Color32::WHITE,
+        );
+        let title_h = title_galley.size().y;
         // Scale to the window's smaller edge so the card stays proportionate on
-        // a tiny (~600px) screen instead of dwarfing the photo.
+        // a tiny (~600px) screen instead of dwarfing the photo, but never let it
+        // fall below the title's own width.
         let short_edge = image_rect.width().min(image_rect.height() + BAR_H);
-        let card_w = (short_edge * 0.26).clamp(150.0, 280.0);
+        let card_w = (short_edge * 0.26)
+            .clamp(150.0, 280.0)
+            .max(title_galley.size().x + pad * 2.0);
         let qr_side = card_w - pad * 2.0;
 
         // Pre-lay-out the URL (scheme stripped) wrapped to the card width so a
@@ -469,13 +479,11 @@ impl PhotoboothApp {
             egui::StrokeKind::Inside,
         );
 
-        ui.painter().text(
-            Pos2::new(card.center().x, card.min.y + pad),
-            Align2::CENTER_TOP,
-            "Scan to get your photos",
-            FontId::proportional(18.0),
-            Color32::WHITE,
+        let title_pos = Pos2::new(
+            card.center().x - title_galley.size().x / 2.0,
+            card.min.y + pad,
         );
+        ui.painter().galley(title_pos, title_galley, Color32::WHITE);
 
         let qr_rect = Rect::from_min_size(
             Pos2::new(card.center().x - qr_side / 2.0, card.min.y + pad + title_h + 8.0),
