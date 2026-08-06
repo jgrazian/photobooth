@@ -1,13 +1,16 @@
 //! Builds the final photo grid from the captured shots (1, 2, or 4 panels).
 //!
 //! Layout geometry (panel size, borders, background) comes from the
-//! [`Composite`] config. Two optional, independent embellishments come from the
-//! [`Banner`] config:
+//! [`Composite`] config. Three optional, independent embellishments come from
+//! the [`Banner`] config:
 //!
 //! - `banner.image` — a graphic overlaid on the bottom-left of the collage
 //!   (`None` ⇒ no banner graphic — the default).
 //! - A caption printed across the top border (`banner.text`, `banner.font_size`,
 //!   `banner.font`); `None`/blank text ⇒ no caption.
+//! - A caption printed across the bottom border (`banner.bottom_text`,
+//!   `banner.bottom_font_size`, `banner.bottom_font`), whose size and font fall
+//!   back to the top caption's when unset.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -55,6 +58,7 @@ pub fn build(shots: &[RgbaImage], comp: &Composite, banner: &Banner) -> RgbaImag
 
     overlay_banner(&mut canvas, banner, comp.banner_box);
     overlay_banner_text(&mut canvas, banner, comp.outer_border);
+    overlay_bottom_text(&mut canvas, banner, comp.outer_border);
 
     canvas
 }
@@ -123,19 +127,57 @@ fn load_banner_font(path: Option<&Path>) -> Result<FontVec, String> {
     }
 }
 
-/// Draw the configured caption in black, horizontally centred and vertically
-/// centred within the top outer-border band. No-op when `banner.text` is
-/// unset/blank; on any failure (missing/invalid font) it logs and leaves the
-/// image untouched.
+/// Draw the top caption, centred in the top outer-border band. No-op when
+/// `banner.text` is unset/blank.
 fn overlay_banner_text(canvas: &mut RgbaImage, banner: &Banner, outer_border: u32) {
     let Some(text) = banner.text.as_deref().filter(|t| !t.trim().is_empty()) else {
         return;
     };
-    let font_size = if banner.font_size > 0.0 { banner.font_size } else { 80.0 };
-    let font = match load_banner_font(banner.font.as_deref()) {
+    let band_center_y = outer_border as f32 / 2.0;
+    draw_caption(
+        canvas,
+        text,
+        banner.font_size,
+        banner.font.as_deref(),
+        band_center_y,
+        "banner text",
+    );
+}
+
+/// Draw the bottom caption, centred in the bottom outer-border band. Size and
+/// font fall back to the top caption's when their `bottom_*` overrides are
+/// unset. No-op when `banner.bottom_text` is unset/blank.
+fn overlay_bottom_text(canvas: &mut RgbaImage, banner: &Banner, outer_border: u32) {
+    let Some(text) = banner.bottom_text.as_deref().filter(|t| !t.trim().is_empty()) else {
+        return;
+    };
+    let band_center_y = canvas.height() as f32 - outer_border as f32 / 2.0;
+    draw_caption(
+        canvas,
+        text,
+        banner.bottom_font_size(),
+        banner.bottom_font(),
+        band_center_y,
+        "bottom banner text",
+    );
+}
+
+/// Draw `text` in black, horizontally centred on the canvas and vertically
+/// centred on `band_center_y`. On any failure (missing/invalid font) it logs
+/// under `what` and leaves the image untouched.
+fn draw_caption(
+    canvas: &mut RgbaImage,
+    text: &str,
+    font_size: f32,
+    font_path: Option<&Path>,
+    band_center_y: f32,
+    what: &str,
+) {
+    let font_size = if font_size > 0.0 { font_size } else { 80.0 };
+    let font = match load_banner_font(font_path) {
         Ok(font) => font,
         Err(e) => {
-            eprintln!("skip banner text: {e}");
+            eprintln!("skip {what}: {e}");
             return;
         }
     };
@@ -168,7 +210,6 @@ fn overlay_banner_text(canvas: &mut RgbaImage, banner: &Banner, outer_border: u3
         return; // nothing visible (e.g. all whitespace)
     };
     let canvas_w = canvas.width() as f32;
-    let band_center_y = outer_border as f32 / 2.0;
     let offset_x = (canvas_w - (ink.max.x - ink.min.x)) / 2.0 - ink.min.x;
     let offset_y = band_center_y - (ink.max.y - ink.min.y) / 2.0 - ink.min.y;
 
@@ -278,6 +319,39 @@ mod tests {
         // 4 photos add a second column: wider than 2, same height.
         assert!(four.width() > two.width());
         assert_eq!(four.height(), two.height());
+    }
+
+    #[test]
+    fn captions_ink_their_own_border_bands() {
+        let panel = RgbaImage::from_pixel(1500, 1000, Rgba([0, 0, 0, 255]));
+        let comp = Composite::default();
+        // Ink in a band means "some pixel is darker than the background".
+        let inked = |img: &RgbaImage, band: std::ops::Range<u32>| {
+            band.flat_map(|y| (0..img.width()).map(move |x| (x, y)))
+                .any(|(x, y)| img.get_pixel(x, y)[0] < comp.background[0])
+        };
+        let top_band = 0..comp.outer_border;
+        let render = |banner: &Banner| build(std::slice::from_ref(&panel), &comp, banner);
+
+        let plain = render(&Banner::default());
+        let bottom_band = plain.height() - comp.outer_border..plain.height();
+        assert!(!inked(&plain, top_band.clone()));
+        assert!(!inked(&plain, bottom_band.clone()));
+
+        let bottom_only = render(&Banner {
+            bottom_text: Some("August 5, 2026".into()),
+            ..Banner::default()
+        });
+        assert!(inked(&bottom_only, bottom_band.clone()));
+        assert!(!inked(&bottom_only, top_band.clone()));
+
+        let both = render(&Banner {
+            text: Some("Joey's Wedding".into()),
+            bottom_text: Some("August 5, 2026".into()),
+            ..Banner::default()
+        });
+        assert!(inked(&both, top_band));
+        assert!(inked(&both, bottom_band));
     }
 }
 

@@ -187,8 +187,10 @@ impl Gallery {
             let items: String = shots
                 .iter()
                 .map(|f| {
+                    let name = download_name(id, f);
                     format!(
-                        "<a class=\"shot\" href=\"/dl/{id}/{f}\">\
+                        "<a class=\"shot\" data-share data-img=\"/img/{id}/{f}\" \
+                            data-name=\"{name}\" href=\"/dl/{id}/{f}\">\
                            <img loading=\"lazy\" src=\"/thumb/{id}/{f}\" alt=\"photo\">\
                          </a>"
                     )
@@ -201,11 +203,16 @@ impl Gallery {
             )
         };
 
+        let dl_name = download_name(id, media);
         let content = format!(
             "<p><a class=\"back\" href=\"/\">← All photos</a></p>\
              <div class=\"hero\"><img src=\"/img/{id}/{media}\" alt=\"your {noun}\"></div>\
-             <div class=\"actions\"><a class=\"btn\" href=\"/dl/{id}/{media}\">{download_label}</a></div>\
-             {shots_section}"
+             <div class=\"actions\">\
+               <a class=\"btn\" data-share data-img=\"/img/{id}/{media}\" \
+                  data-name=\"{dl_name}\" href=\"/dl/{id}/{media}\">{download_label}</a>\
+             </div>\
+             {shots_section}\
+             <script>{SHARE_JS}</script>"
         );
         html(&page("Your Photos", "Your Photos", &content))
     }
@@ -435,6 +442,41 @@ main{max-width:900px;margin:0 auto;padding:12px 16px 48px}\
 .btn{display:inline-block;background:#0078d2;color:#fff;text-decoration:none;font-weight:600;padding:14px 28px;border-radius:12px}\
 .btn:active{background:#0063ad}\
 .back{color:#8ab4ff;text-decoration:none}\
+";
+
+/// Client-side share handler. On phones (iOS Safari, Android Chrome) the plain
+/// `Content-Disposition: attachment` link only offers \"save to Files\" — never
+/// the Photos app. The Web Share API hands the image to the native share sheet,
+/// which *does* offer \"Save Image\" → Photos. We warm the blob on touch so
+/// `navigator.share()` fires inside the tap's user-activation window, and fall
+/// back to the ordinary download link on desktop or if sharing is unavailable.
+const SHARE_JS: &str = "\
+(function(){\
+  if(!navigator.canShare||!navigator.share)return;\
+  try{if(!navigator.canShare({files:[new File([new Blob()],'x.jpg',{type:'image/jpeg'})]}))return;}catch(e){return;}\
+  var cache={};\
+  function prime(a){\
+    if(!cache[a.dataset.img]){\
+      cache[a.dataset.img]=fetch(a.dataset.img).then(function(r){return r.blob();}).then(function(b){\
+        return new File([b],a.dataset.name,{type:b.type||'image/jpeg'});\
+      });\
+    }\
+    return cache[a.dataset.img];\
+  }\
+  document.querySelectorAll('a[data-share]').forEach(function(a){\
+    a.addEventListener('touchstart',function(){prime(a);},{passive:true});\
+    a.addEventListener('click',function(ev){\
+      ev.preventDefault();\
+      prime(a).then(function(file){\
+        if(!navigator.canShare({files:[file]}))throw 0;\
+        return navigator.share({files:[file]});\
+      }).catch(function(err){\
+        if(err&&err.name==='AbortError')return;\
+        window.location.href=a.getAttribute('href');\
+      });\
+    });\
+  });\
+})();\
 ";
 
 #[cfg(test)]

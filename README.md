@@ -134,6 +134,8 @@ banner:
   image: /path/to/banner.png            # graphic on the collage (omitted ⇒ none)
   text: "Joey's Wedding"                # top-border caption (omitted ⇒ none)
   font_size: 80
+  bottom_text: "August 5, 2026"         # bottom-border caption (omitted ⇒ none)
+  bottom_font_size: 60                  # defaults to font_size
 ```
 
 ## Running
@@ -178,19 +180,28 @@ final image):
 | ---------------- | ----------------- | ------------------------------------------------- |
 | `panel_width`    | `1000`            | width each shot is scaled to in the grid          |
 | `inner_border`   | `24`              | gap between adjacent photos                        |
-| `outer_border`   | `100`             | border around the edge (the caption sits here)    |
+| `outer_border`   | `100`             | border around the edge (the captions sit here)    |
 | `banner_box`     | `400`             | box the banner graphic is scaled to fit           |
 | `background`     | `[250, 250, 250]` | RGB "paper" colour behind the photos              |
 
-Two optional banner overlays — both off by default — can be layered on top,
+Three optional banner overlays — all off by default — can be layered on top,
 under the `banner` key:
 
-| `banner.` key | What it does                                                       |
-| ------------- | ------------------------------------------------------------------ |
-| `image`       | path to a graphic overlaid on the bottom-left (omitted ⇒ no banner graphic) |
-| `text`        | caption text, in black, centred along the top border (omitted/blank ⇒ no caption) |
-| `font_size`   | caption pixel size (default `80`)                                  |
-| `font`        | path to a `.ttf`/`.otf` font (default: bundled `assets/Tangerine-Regular.ttf`) |
+| `banner.` key      | What it does                                                       |
+| ------------------ | ------------------------------------------------------------------ |
+| `image`            | path to a graphic overlaid on the bottom-left (omitted ⇒ no banner graphic) |
+| `text`             | caption text, in black, centred along the top border (omitted/blank ⇒ no caption) |
+| `font_size`        | top caption pixel size (default `80`)                              |
+| `font`             | path to a `.ttf`/`.otf` font (default: bundled `assets/Tangerine-Regular.ttf`) |
+| `bottom_text`      | caption centred along the *bottom* border (omitted/blank ⇒ no bottom caption) |
+| `bottom_font_size` | bottom caption pixel size (default: `font_size`)                   |
+| `bottom_font`      | bottom caption font (default: `font`, i.e. the bundled font unless overridden) |
+
+The top and bottom captions are independent — set either, both, or neither.
+Both are drawn inside the `outer_border` band, so widen that band if a caption
+looks cramped. The banner graphic sits in the bottom-left corner, so a long
+bottom caption can run into it; shrink `banner_box` or the caption if they
+collide.
 
 To preview the layout without a camera, render a template — black boxes in
 place of the photos — to `./composite-template.jpg` (reads `composite` and

@@ -51,9 +51,16 @@ boomerang:
   frame_delay_ms: 60  # playback speed per frame of the GIF + on-screen loop
   resolution: 480     # GIF longest side in px; capped by the camera's liveview
 
-# Optional banner overlays on the composite. Both parts are off by default.
+# Optional banner overlays on the composite. Every part is off by default.
 banner:
   # image: /path/to/banner.png # graphic overlaid bottom-left (omitted ⇒ none)
   text: "Joey's Wedding"       # caption across the top border (blank/omitted ⇒ none)
   font_size: 80                # pixel size
   # font: /path/to/font.ttf    # defaults to the bundled Tangerine-Regular.ttf
+
+  # Second caption across the bottom border, independent of the top one — set
+  # either, both, or neither. It sits in the bottom `outer_border` band, so give
+  # that band enough room (and mind the banner graphic, which sits bottom-left).
+  bottom_text: "August 5, 2026"  # blank/omitted ⇒ no bottom caption
+  # bottom_font_size: 60         # defaults to font_size above
+  # bottom_font: /path/to/font.ttf # defaults to `font` above

@@ -31,9 +31,12 @@
 //!   resolution: 480                       # GIF longest side, in pixels
 //! banner:
 //!   image: /path/to/banner.png            # graphic overlaid on the collage
-//!   text: "Joey's Wedding"
+//!   text: "Joey's Wedding"                # caption across the top border
 //!   font_size: 80
 //!   font: /path/to/font.ttf
+//!   bottom_text: "August 5, 2026"         # caption across the bottom border
+//!   bottom_font_size: 60                  # defaults to font_size
+//!   bottom_font: /path/to/other.ttf       # defaults to font
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -151,7 +154,7 @@ impl Default for Composite {
     }
 }
 
-/// Optional composite embellishments. Both parts are off by default.
+/// Optional composite embellishments. Every part is off by default.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Banner {
@@ -160,10 +163,18 @@ pub struct Banner {
     pub image: Option<PathBuf>,
     /// Caption rendered across the top border. `None`/blank ⇒ no caption.
     pub text: Option<String>,
-    /// Caption pixel size.
+    /// Top caption pixel size.
     pub font_size: f32,
-    /// Override caption font (`.ttf`/`.otf`). `None` uses the bundled font.
+    /// Override top caption font (`.ttf`/`.otf`). `None` uses the bundled font.
     pub font: Option<PathBuf>,
+    /// Caption rendered across the bottom border. `None`/blank ⇒ no bottom
+    /// caption. Independent of the top caption — either, both, or neither.
+    pub bottom_text: Option<String>,
+    /// Bottom caption pixel size. `None` reuses [`Banner::font_size`].
+    pub bottom_font_size: Option<f32>,
+    /// Override bottom caption font. `None` reuses [`Banner::font`] (which
+    /// itself falls back to the bundled font).
+    pub bottom_font: Option<PathBuf>,
 }
 
 impl Default for Banner {
@@ -173,7 +184,24 @@ impl Default for Banner {
             text: None,
             font_size: 80.0,
             font: None,
+            bottom_text: None,
+            bottom_font_size: None,
+            bottom_font: None,
         }
+    }
+}
+
+impl Banner {
+    /// Pixel size for the bottom caption: its own override, else the top
+    /// caption's size.
+    pub fn bottom_font_size(&self) -> f32 {
+        self.bottom_font_size.unwrap_or(self.font_size)
+    }
+
+    /// Font path for the bottom caption: its own override, else the top
+    /// caption's font (`None` ⇒ the bundled font).
+    pub fn bottom_font(&self) -> Option<&Path> {
+        self.bottom_font.as_deref().or(self.font.as_deref())
     }
 }
 
@@ -242,6 +270,26 @@ mod tests {
         // Untouched keys keep their defaults.
         assert_eq!(cfg.captures_dir, PathBuf::from("captures"));
         assert_eq!(cfg.banner.font_size, 80.0);
+    }
+
+    #[test]
+    fn bottom_caption_falls_back_to_top_caption_style() {
+        let cfg: Config = yaml_serde::from_str(
+            "banner:\n  font_size: 50\n  font: /tmp/top.ttf\n  bottom_text: Hello\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.banner.bottom_font_size(), 50.0);
+        assert_eq!(cfg.banner.bottom_font(), Some(Path::new("/tmp/top.ttf")));
+    }
+
+    #[test]
+    fn bottom_caption_overrides_win() {
+        let cfg: Config = yaml_serde::from_str(
+            "banner:\n  font_size: 50\n  font: /tmp/top.ttf\n  bottom_font_size: 30\n  bottom_font: /tmp/bottom.ttf\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.banner.bottom_font_size(), 30.0);
+        assert_eq!(cfg.banner.bottom_font(), Some(Path::new("/tmp/bottom.ttf")));
     }
 
     #[test]
