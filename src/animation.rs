@@ -67,9 +67,12 @@ pub fn boomerang_order(n: usize) -> Vec<usize> {
     order
 }
 
-/// Resize so the longest side is `max_side`, preserving aspect ratio. Frames
+/// Resize so the longest side is `max_side`, preserving aspect ratio. Images
 /// already within bounds are returned as-is.
-fn downscale(img: &RgbaImage, max_side: u32) -> RgbaImage {
+///
+/// Shared with the camera worker (display/GIF frames) and the web server
+/// (gallery thumbnails) — every image the booth shrinks wants these semantics.
+pub fn downscale(img: &RgbaImage, max_side: u32) -> RgbaImage {
     let (w, h) = (img.width(), img.height());
     if w.max(h) <= max_side {
         return img.clone();

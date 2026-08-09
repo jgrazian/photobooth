@@ -51,6 +51,15 @@ boomerang:
   frame_delay_ms: 60  # playback speed per frame of the GIF + on-screen loop
   resolution: 480     # GIF longest side in px; capped by the camera's liveview
 
+# Autofocus timing. Guests lean in to tap the button and then step back to pose,
+# so focusing the instant a session starts locks the lens on the wrong distance —
+# and since the AF drive blocks, the preview freezes on a close-up face right when
+# people are trying to frame up. This is a preview-only pause (nothing is drawn
+# over it) before the first autofocus run, giving them time to get into position.
+# Set to 0 to focus immediately, as older builds did.
+focus:
+  settle_ms: 2000
+
 # Optional banner overlays on the composite. Every part is off by default.
 banner:
   # image: /path/to/banner.png # graphic overlaid bottom-left (omitted ⇒ none)

@@ -88,6 +88,7 @@ fn main() -> eframe::Result {
         captures_dir: cfg.captures_dir.clone(),
         composite: cfg.composite.clone(),
         boomerang: cfg.boomerang.clone(),
+        focus: cfg.focus.clone(),
         banner: cfg.banner.clone(),
         webcam: cfg.webcam,
         debug: cfg.debug,

@@ -21,6 +21,9 @@ use crate::qr;
 enum Phase {
     Connecting,
     Ready,
+    /// Settling before a take: bare live preview, so guests can step back and
+    /// frame up before autofocus fires. See [`crate::config::Focus`].
+    Preparing,
     Countdown { shot: usize, remaining: u32 },
     Capturing { shot: usize },
     Review { shot: usize },
@@ -49,6 +52,9 @@ pub struct PhotoboothApp {
     config: SessionConfig,
     /// `true` while the full-screen settings picker is up.
     show_config: bool,
+    /// Which take of a repeat run is in flight, as `(index, total)`. `(0, 1)`
+    /// for an ordinary single-take session, where no "Take N of M" badge shows.
+    run: (usize, usize),
 
     /// URL guests scan to download the finished set (`<public_url>/s/<id>`).
     /// `Some` once a composite is saved.
@@ -88,6 +94,7 @@ impl PhotoboothApp {
             error: None,
             config,
             show_config: false,
+            run: (0, 1),
             download_url: None,
             qr: None,
             live: None,
@@ -122,8 +129,12 @@ impl PhotoboothApp {
         }
     }
 
-    /// Kick off a new session, clearing any previous results.
-    fn begin_session(&mut self) {
+    /// Kick off a new session, clearing any previous results. `repeat` is how
+    /// many boomerangs to record back-to-back (1 for an ordinary single take);
+    /// photo sessions ignore it.
+    fn begin_session(&mut self, repeat: usize) {
+        self.config.repeat = repeat;
+        self.run = (0, repeat);
         self.composite = None;
         self.last_captured = None;
         self.download_url = None;
@@ -135,7 +146,9 @@ impl PhotoboothApp {
             CaptureMode::Photos => vec![None; self.config.shots],
             CaptureMode::Boomerang => Vec::new(),
         };
-        self.phase = Phase::Countdown { shot: 0, remaining: self.config.countdown_secs as u32 };
+        // The worker opens with a settle pause, so show that immediately rather
+        // than flashing a countdown the camera hasn't started yet.
+        self.phase = Phase::Preparing;
         let _ = self.cmd_tx.send(Cmd::Start(self.config));
     }
 
@@ -219,7 +232,12 @@ impl PhotoboothApp {
                         self.build_qr(path);
                     }
                 }
-                Event::Status(status) => self.phase = phase_from(status),
+                Event::Status(status) => {
+                    if let Status::Preparing { take, takes } = status {
+                        self.run = (take, takes);
+                    }
+                    self.phase = phase_from(status);
+                }
                 Event::Error(msg) => {
                     self.error = Some(msg);
                     self.phase = Phase::Error;
@@ -302,7 +320,11 @@ impl PhotoboothApp {
     fn draw_image_area(&mut self, ui: &mut egui::Ui, rect: Rect) {
         // Background image for the current phase.
         match &self.phase {
-            Phase::Ready | Phase::Countdown { .. } | Phase::Capturing { .. } | Phase::Recording => {
+            Phase::Ready
+            | Phase::Preparing
+            | Phase::Countdown { .. }
+            | Phase::Capturing { .. }
+            | Phase::Recording => {
                 paint_fit(ui, rect, self.live.as_ref());
             }
             Phase::Review { .. } => paint_fit(ui, rect, self.last_captured.as_ref()),
@@ -329,13 +351,19 @@ impl PhotoboothApp {
                     );
                 }
             }
+            // Deliberately bare: the whole point of the settle pause is that
+            // guests see nothing but themselves and can frame up. The only
+            // exception is a repeat run, where they need to know one's coming.
+            Phase::Preparing => self.draw_run_badge(ui, rect),
             Phase::Countdown { shot, remaining } => {
-                // Boomerang is a single take, so it drops the "Photo N of M" badge.
+                // Boomerang is a single take, so it drops the "Photo N of M"
+                // badge — a repeat run's "Take N of M" takes that slot instead.
                 let total = match self.config.mode {
                     CaptureMode::Photos => self.config.shots,
                     CaptureMode::Boomerang => 1,
                 };
-                draw_countdown(ui, rect, shot, remaining, total)
+                draw_countdown(ui, rect, shot, remaining, total);
+                self.draw_run_badge(ui, rect);
             }
             Phase::Capturing { shot } => {
                 progress_badge(ui, rect, shot, self.config.shots);
@@ -345,7 +373,10 @@ impl PhotoboothApp {
                 progress_badge(ui, rect, shot, self.config.shots);
                 corner_check(ui, rect);
             }
-            Phase::Recording => center_message(ui, rect, "Strike a pose!", Color32::WHITE),
+            Phase::Recording => {
+                center_message(ui, rect, "Strike a pose!", Color32::WHITE);
+                self.draw_run_badge(ui, rect);
+            }
             Phase::Compositing => center_message(ui, rect, "Creating your photo…", Color32::WHITE),
             Phase::Finished => self.draw_qr_panel(ui, rect),
         }
@@ -378,19 +409,63 @@ impl PhotoboothApp {
             return;
         }
 
-        // "Take Photo" is only actionable once the camera is idle and ready
-        // (or after a finished set); it's greyed out while connecting or mid-run.
+        // The take buttons are only actionable once the camera is idle and ready
+        // (or after a finished set); they're greyed out while connecting or
+        // mid-run.
         let finished = matches!(self.phase, Phase::Finished);
         let can_take = matches!(self.phase, Phase::Ready) || finished;
+        let boomerang = self.config.mode == CaptureMode::Boomerang;
+
+        // Repeat buttons record several boomerangs back-to-back into one session
+        // (one QR for the lot), so a group doesn't have to re-tap between takes.
+        // Photo mode already has its own multi-shot count, so it doesn't get them.
+        let repeats: &[usize] = if boomerang { &[3, 5] } else { &[] };
 
         let take_w = 300.0;
-        let take_label = if finished { "Take New Photo" } else { "Take Photo" };
-        let take_rect = Rect::from_min_size(
-            Pos2::new(bar.center().x - take_w / 2.0, y),
-            Vec2::new(take_w, btn_h),
-        );
+        let repeat_w = 100.0;
+        let gap = 14.0;
+        let total_w = take_w + repeats.len() as f32 * (gap + repeat_w);
+        let mut x = bar.center().x - total_w / 2.0;
+
+        let take_label = match (boomerang, finished) {
+            (true, true) => "New Boomerang",
+            (true, false) => "Take Boomerang",
+            (false, true) => "Take New Photo",
+            (false, false) => "Take Photo",
+        };
+        let take_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(take_w, btn_h));
         if place_button(ui, take_rect, take_label, GREEN, can_take) {
-            self.begin_session();
+            self.begin_session(1);
+        }
+        x += take_w;
+
+        if !repeats.is_empty() {
+            // Label the pair, so "3×" / "5×" aren't bare numbers next to a verb.
+            let first_x = x + gap;
+            let span = repeats.len() as f32 * (gap + repeat_w) - gap;
+            ui.painter().text(
+                Pos2::new(first_x + span / 2.0, bar.min.y + 8.0),
+                Align2::CENTER_TOP,
+                "Repeat",
+                FontId::proportional(15.0),
+                Color32::from_gray(150),
+            );
+        }
+        for &n in repeats {
+            x += gap;
+            let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(repeat_w, btn_h));
+            if place_button(ui, rect, &format!("{n}×"), SELECT, can_take) {
+                self.begin_session(n);
+            }
+            x += repeat_w;
+        }
+    }
+
+    /// "Take N of M" badge, drawn only while a multi-take repeat run is going.
+    fn draw_run_badge(&self, ui: &egui::Ui, rect: Rect) {
+        let (take, takes) = self.run;
+        if takes > 1 {
+            top_badge(ui, rect, &format!("Take {} of {}", take + 1, takes));
         }
     }
 
@@ -847,10 +922,15 @@ fn draw_countdown(ui: &egui::Ui, rect: Rect, shot: usize, remaining: u32, total:
 
 /// "Photo N of M" badge at the top of the screen.
 fn progress_badge(ui: &egui::Ui, rect: Rect, shot: usize, total: usize) {
+    top_badge(ui, rect, &format!("Photo {} of {}", shot + 1, total));
+}
+
+/// A line of text on a translucent plate, centred near the top of `rect`. Only
+/// one badge is ever drawn at a time — they'd overlap.
+fn top_badge(ui: &egui::Ui, rect: Rect, text: &str) {
     let painter = ui.painter();
     let pos = rect.center_top() + Vec2::new(0.0, 30.0);
-    let text = format!("Photo {} of {}", shot + 1, total);
-    let galley = painter.layout_no_wrap(text, FontId::proportional(26.0), Color32::WHITE);
+    let galley = painter.layout_no_wrap(text.to_owned(), FontId::proportional(26.0), Color32::WHITE);
     let pad = Vec2::new(18.0, 8.0);
     let bg = Rect::from_center_size(pos, galley.size() + pad * 2.0);
     painter.rect_filled(bg, 10.0, Color32::from_black_alpha(140));
@@ -886,6 +966,7 @@ fn center_message(ui: &egui::Ui, rect: Rect, text: &str, color: Color32) {
 fn phase_from(status: Status) -> Phase {
     match status {
         Status::Idle => Phase::Ready,
+        Status::Preparing { .. } => Phase::Preparing,
         Status::Countdown { shot, remaining } => Phase::Countdown { shot, remaining },
         Status::Capturing { shot } => Phase::Capturing { shot },
         Status::Review { shot } => Phase::Review { shot },

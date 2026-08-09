@@ -45,6 +45,33 @@ Capture rate and playback rate are independent: if you slow capture with
 `interval_ms`, raise `frame_delay_ms` to match if you want the loop to play at
 natural speed rather than sped up.
 
+#### Repeat runs (3× / 5×)
+
+Next to the green take button, boomerang mode adds **Repeat** buttons — **3×**
+and **5×** — that record that many boomerangs back-to-back without anyone having
+to reach for the button between takes. A "Take N of M" badge tracks the run.
+
+All the takes of a run land in **one session directory** (`boomerang.gif`,
+`boomerang-2.gif`, …), so the single QR code at the end covers the whole set:
+the guest scans once and their session page lists every take with its own
+download button. Photo mode has no repeat buttons — its shot count already fills
+that role.
+
+### Autofocus timing
+
+Autofocus runs at two points in every session: once after a short settle pause at
+the start, and again immediately before each shutter release (photos) or before
+recording starts (boomerangs). That last one matters — the countdown is exactly
+when people move into their final pose, so a focus lock taken before it is
+usually stale.
+
+The settle pause (`focus.settle_ms`, default `2000`) is live preview and nothing
+else: no countdown, no badge. Guests lean *in* to tap the button and then step
+*back* to pose, so focusing the instant a session starts locks onto the wrong
+distance — and because the AF drive blocks, the preview freezes on a close-up
+face right when people are trying to frame themselves. Set it to `0` to focus
+immediately.
+
 ## Photo distribution (QR + web gallery)
 
 The booth *is* the web server. It runs a small HTTP server (see `src/server.rs`)
@@ -53,12 +80,34 @@ on a background thread that serves straight off the `./captures/` directory:
 | Route             | Page                                                          |
 | ----------------- | ------------------------------------------------------------- |
 | `/`               | Gallery: every session (photo or boomerang), newest first.    |
-| `/s/<id>`         | One session: the collage/GIF + any shots, with downloads.     |
+| `/s/<id>`         | One session: the collage/GIF(s) + any shots, with downloads.  |
 | `/img/<id>/<f>`   | Image bytes, shown inline.                                     |
-| `/thumb/<id>/<f>` | A small cached JPEG thumbnail, for the gallery grids.         |
+| `/thumb/<id>/<f>` | A small cached thumbnail, for the gallery grids.              |
 | `/dl/<id>/<f>`    | Image bytes as a download (attachment).                       |
 
 The QR shown on the finished screen encodes `<public_url>/s/<session-id>`.
+
+### Keeping a party-sized gallery fast
+
+The raw media is far too heavy to put on one page — a 720p boomerang is 2-4 MB,
+so an index of 200 sessions would be hundreds of megabytes over venue wi-fi.
+Three things keep it usable, and they compound:
+
+- **Thumbnails.** `/thumb/` re-encodes stills small and boomerangs as *smaller
+  animated GIFs* (360 px longest side, and half the frames when the source plays
+  fast enough to spare them, with delays stretched so playback speed is
+  unchanged). That's typically **3-7× smaller** per card. Thumbnails are cached
+  on disk under `./captures/.thumbs/` so they survive a restart, and a background
+  thread pre-generates them — including for sessions shot while the booth runs.
+- **Deferred loading.** Grid cards reserve their space in CSS and fetch their
+  image only once scrolled near, so opening the index costs one small HTML
+  document rather than every thumbnail at once.
+- **Conditional requests.** Every image carries an `ETag`, so a reload answers
+  `304 Not Modified` with no body instead of re-sending the bytes.
+
+To force every thumbnail to regenerate (e.g. after changing the sizes in
+`server.rs`), delete `./captures/.thumbs/` — or bump `THUMB_VERSION`, which
+changes the cache filenames and the `ETag`s together.
 
 > **Open gallery:** anyone with the URL can browse all of the party's photos —
 > there's no per-guest authentication. That's intended for a shared event.

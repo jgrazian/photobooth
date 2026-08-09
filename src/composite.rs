@@ -280,9 +280,18 @@ pub fn save_composite(dir: &Path, image: &RgbaImage) -> Result<PathBuf, String> 
     Ok(path)
 }
 
-/// Save the encoded boomerang GIF as `boomerang.gif` in `dir`.
-pub fn save_boomerang(dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
-    let path = dir.join("boomerang.gif");
+/// Save the encoded boomerang GIF for take `index` (1-based) in `dir`.
+///
+/// The first take is plain `boomerang.gif`; a repeat run's later takes are
+/// `boomerang-2.gif`, `boomerang-3.gif`, … in the *same* session directory, so
+/// the whole run is behind one QR code (see `boomerang_index` in `server.rs`).
+pub fn save_boomerang(dir: &Path, index: usize, bytes: &[u8]) -> Result<PathBuf, String> {
+    let name = if index <= 1 {
+        "boomerang.gif".to_string()
+    } else {
+        format!("boomerang-{index}.gif")
+    };
+    let path = dir.join(name);
     std::fs::write(&path, bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(path)
 }

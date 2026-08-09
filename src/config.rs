@@ -29,6 +29,8 @@
 //!   interval_ms: 0                        # spacing between grabs (0 = fastest)
 //!   frame_delay_ms: 60                    # playback speed (~16 fps)
 //!   resolution: 480                       # GIF longest side, in pixels
+//! focus:
+//!   settle_ms: 2000                       # preview-only pause before the 1st AF
 //! banner:
 //!   image: /path/to/banner.png            # graphic overlaid on the collage
 //!   text: "Joey's Wedding"                # caption across the top border
@@ -40,6 +42,7 @@
 //! ```
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -70,6 +73,8 @@ pub struct Config {
     pub composite: Composite,
     /// Boomerang-GIF capture and playback tuning.
     pub boomerang: BoomerangConfig,
+    /// Autofocus timing.
+    pub focus: Focus,
     /// Optional banner overlays on the composite.
     pub banner: Banner,
     /// Path this config was loaded from, if any. Not a YAML key — filled in by
@@ -89,6 +94,7 @@ impl Default for Config {
             webcam: false,
             composite: Composite::default(),
             boomerang: BoomerangConfig::default(),
+            focus: Focus::default(),
             banner: Banner::default(),
             source: None,
         }
@@ -122,6 +128,34 @@ impl Default for BoomerangConfig {
             frame_delay_ms: 120,
             resolution: 720,
         }
+    }
+}
+
+/// Autofocus timing.
+///
+/// Guests lean in to tap the button and then step *back* to pose, so focusing
+/// the instant a session starts locks the lens onto the wrong distance — and
+/// because the drive is blocking, the preview also freezes on a close-up face
+/// just as people are trying to frame themselves. A short preview-only pause
+/// first lets them get into position before AF fires.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Focus {
+    /// How long the session waits, streaming live preview and drawing nothing
+    /// over it, before the first autofocus run. `0` focuses immediately.
+    pub settle_ms: u64,
+}
+
+impl Default for Focus {
+    fn default() -> Self {
+        Self { settle_ms: 2000 }
+    }
+}
+
+impl Focus {
+    /// [`Focus::settle_ms`] as a [`Duration`].
+    pub fn settle(&self) -> Duration {
+        Duration::from_millis(self.settle_ms)
     }
 }
 
@@ -260,6 +294,7 @@ mod tests {
         assert!(!cfg.fullscreen);
         assert!(cfg.public_url.is_none());
         assert_eq!(cfg.banner.font_size, 80.0);
+        assert_eq!(cfg.focus.settle(), Duration::from_millis(2000));
     }
 
     #[test]

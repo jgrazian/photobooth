@@ -13,11 +13,11 @@ use std::time::{Duration, Instant};
 use egui::{ColorImage, Context as EguiContext};
 use gphoto2::widget::{RadioWidget, ToggleWidget, Widget};
 use gphoto2::{Camera, Context};
-use image::{RgbaImage, imageops};
+use image::RgbaImage;
 
-use crate::animation;
+use crate::animation::{self, downscale};
 use crate::composite;
-use crate::config::{Banner, BoomerangConfig, Composite};
+use crate::config::{Banner, BoomerangConfig, Composite, Focus};
 
 /// Settings the camera worker owns for the life of the process (it runs on its
 /// own thread, so it holds an owned copy rather than borrowing the config).
@@ -29,6 +29,8 @@ pub struct CameraSettings {
     pub composite: Composite,
     /// Boomerang capture/playback tuning.
     pub boomerang: BoomerangConfig,
+    /// Autofocus timing.
+    pub focus: Focus,
     /// Banner overlays applied to the composite.
     pub banner: Banner,
     /// Force the Mac webcam instead of probing for a DSLR (dev/testing).
@@ -56,6 +58,11 @@ pub struct SessionConfig {
     pub shots: usize,
     /// Seconds the on-screen countdown runs before capture (3, 5, or 7).
     pub countdown_secs: u64,
+    /// How many boomerangs to record back-to-back, chosen per-tap via the bar's
+    /// repeat buttons (1 = the ordinary single take). Every take lands in the
+    /// same session directory, so the whole run is behind one QR code. Ignored
+    /// in [`CaptureMode::Photos`], where the shot count already plays this role.
+    pub repeat: usize,
 }
 
 impl Default for SessionConfig {
@@ -64,6 +71,7 @@ impl Default for SessionConfig {
             mode: CaptureMode::Photos,
             shots: 4,
             countdown_secs: 5,
+            repeat: 1,
         }
     }
 }
@@ -111,6 +119,10 @@ pub enum Event {
 pub enum Status {
     /// No session running; live preview is showing.
     Idle,
+    /// Settling before take `take` of `takes` (both 0-based/total): live preview
+    /// only, deliberately un-decorated, while guests step back and frame up (see
+    /// [`crate::config::Focus`]).
+    Preparing { take: usize, takes: usize },
     /// Counting down to shot `shot` (0-based); `remaining` runs countdown_secs..=1.
     Countdown { shot: usize, remaining: u32 },
     /// Triggering the shutter for `shot`.
@@ -398,11 +410,11 @@ fn run_photos(
         }
     };
 
-    // Prime autofocus once when the shoot begins (live view must be active first).
-    if let Ok(img) = source.preview() {
-        let _ = tx.send(Event::Preview(img));
-        ctx.request_repaint();
-    }
+    // Wake live view and let the guests settle into frame, then prime autofocus
+    // once for the shoot (live view must be active before AF will drive).
+    let _ = tx.send(Event::Status(Status::Preparing { take: 0, takes: 1 }));
+    ctx.request_repaint();
+    settle(ctx, source, tx, settings.focus.settle());
     source.autofocus();
 
     for shot in 0..cfg.shots {
@@ -467,6 +479,30 @@ fn run_photos(
     ctx.request_repaint();
 }
 
+/// Stream live preview for `dur` and do nothing else, then return.
+///
+/// This wakes live view (it stops after each capture, and autofocus won't drive
+/// without it) and buys guests a moment to step back from the button and frame
+/// themselves *before* AF locks on. Always grabs at least one frame, so a
+/// `settle_ms` of 0 still wakes the stream.
+fn settle(ctx: &EguiContext, source: &mut dyn CameraSource, tx: &Sender<Event>, dur: Duration) {
+    let start = Instant::now();
+    loop {
+        match source.preview() {
+            Ok(img) => {
+                let _ = tx.send(Event::Preview(img));
+                ctx.request_repaint();
+            }
+            // Don't spin on a camera that's refusing frames; the session's own
+            // capture step will surface the real error.
+            Err(_) => thread::sleep(Duration::from_millis(50)),
+        }
+        if start.elapsed() >= dur {
+            return;
+        }
+    }
+}
+
 /// Run the on-screen countdown for `countdown_secs`, streaming live preview
 /// underneath and emitting a `Countdown` status each second. Shared by both
 /// capture modes; `shot` labels which shot the badge shows (0 for boomerang).
@@ -497,8 +533,12 @@ fn run_countdown(
     }
 }
 
-/// Run a boomerang session: one countdown, then record a burst of preview
-/// frames, encode them into a looping GIF, and show it on screen.
+/// Run a boomerang session: `cfg.repeat` takes back-to-back, each a settle, a
+/// countdown and a burst of preview frames encoded into a looping GIF.
+///
+/// Every take saves into the *same* session directory (`boomerang.gif`,
+/// `boomerang-2.gif`, …) so one QR code at the end hands guests the whole run.
+/// The finished screen loops the last take.
 fn run_boomerang(
     ctx: &EguiContext,
     source: &mut dyn CameraSource,
@@ -514,67 +554,83 @@ fn run_boomerang(
         }
     };
 
-    // Wake live view, prime focus, and count down (badge reads "Photo 1 of 1").
-    if let Ok(img) = source.preview() {
-        let _ = tx.send(Event::Preview(img));
+    let takes = cfg.repeat.max(1);
+    let mut last: Option<(Vec<RgbaImage>, Option<String>)> = None;
+
+    for take in 0..takes {
+        // Live preview only, so guests can back away from the button and frame
+        // up (with a "Take N of M" badge once a repeat run is under way), then
+        // focus on where they actually ended up.
+        let _ = tx.send(Event::Status(Status::Preparing { take, takes }));
         ctx.request_repaint();
-    }
-    source.autofocus();
-    run_countdown(ctx, source, tx, 0, cfg.countdown_secs);
+        settle(ctx, source, tx, settings.focus.settle());
+        source.autofocus();
 
-    // --- Record: grab frames (optionally spaced by `interval_ms`), downscaled
-    //     once to GIF size so the same buffers drive both the on-screen loop and
-    //     the encoder. ---
-    let boom = &settings.boomerang;
-    let count = boom.frames.max(2); // need ≥2 frames for a loop
-    let _ = tx.send(Event::Status(Status::Recording));
-    ctx.request_repaint();
-    let mut frames: Vec<RgbaImage> = Vec::with_capacity(count);
-    while frames.len() < count {
-        if boom.interval_ms > 0 && !frames.is_empty() {
-            thread::sleep(Duration::from_millis(boom.interval_ms));
-        }
-        match source.preview_raw() {
-            Ok(img) => {
-                let frame = downscale(&img, boom.resolution);
-                let _ = tx.send(Event::Preview(to_color_image(&frame)));
-                ctx.request_repaint();
-                frames.push(frame);
+        run_countdown(ctx, source, tx, 0, cfg.countdown_secs);
+
+        // Refocus at the last moment: the countdown is exactly when people move
+        // into their final pose, so the pre-countdown lock is usually stale by
+        // the time recording starts. (Photo mode does the same before each
+        // shutter release.)
+        source.autofocus();
+
+        // --- Record: grab frames (optionally spaced by `interval_ms`),
+        //     downscaled once to GIF size so the same buffers drive both the
+        //     on-screen loop and the encoder. ---
+        let boom = &settings.boomerang;
+        let count = boom.frames.max(2); // need ≥2 frames for a loop
+        let _ = tx.send(Event::Status(Status::Recording));
+        ctx.request_repaint();
+        let mut frames: Vec<RgbaImage> = Vec::with_capacity(count);
+        while frames.len() < count {
+            if boom.interval_ms > 0 && !frames.is_empty() {
+                thread::sleep(Duration::from_millis(boom.interval_ms));
             }
+            match source.preview_raw() {
+                Ok(img) => {
+                    let frame = downscale(&img, boom.resolution);
+                    let _ = tx.send(Event::Preview(to_color_image(&frame)));
+                    ctx.request_repaint();
+                    frames.push(frame);
+                }
+                Err(e) => {
+                    let _ = tx.send(Event::Error(e));
+                    ctx.request_repaint();
+                    return; // abort the run; earlier takes stay saved
+                }
+            }
+        }
+
+        // --- Encode + save the looping GIF. ---
+        let _ = tx.send(Event::Status(Status::Compositing));
+        ctx.request_repaint();
+        let bytes = match animation::encode_boomerang(&frames, boom.frame_delay_ms, boom.resolution)
+        {
+            Ok(bytes) => bytes,
             Err(e) => {
-                let _ = tx.send(Event::Error(e));
+                let _ = tx.send(Event::Error(format!("Couldn't make boomerang: {e}")));
                 ctx.request_repaint();
-                return; // abort the session
+                return; // abort — nothing to show or download
             }
-        }
+        };
+        let saved = session_dir.as_ref().and_then(|dir| {
+            match composite::save_boomerang(dir, take + 1, &bytes) {
+                Ok(path) => Some(path.display().to_string()),
+                Err(e) => {
+                    let _ = tx.send(Event::Error(format!("Couldn't save boomerang: {e}")));
+                    None
+                }
+            }
+        });
+        last = Some((frames, saved));
     }
 
-    // --- Encode + save the looping GIF. ---
-    let _ = tx.send(Event::Status(Status::Compositing));
-    ctx.request_repaint();
-    let bytes = match animation::encode_boomerang(&frames, boom.frame_delay_ms, boom.resolution) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            let _ = tx.send(Event::Error(format!("Couldn't make boomerang: {e}")));
-            ctx.request_repaint();
-            return; // abort — nothing to show or download
-        }
-    };
-    let saved = session_dir.as_ref().and_then(|dir| {
-        match composite::save_boomerang(dir, &bytes) {
-            Ok(path) => Some(path.display().to_string()),
-            Err(e) => {
-                let _ = tx.send(Event::Error(format!("Couldn't save boomerang: {e}")));
-                None
-            }
-        }
-    });
-
-    let display: Vec<ColorImage> = frames.iter().map(to_color_image).collect();
-    let _ = tx.send(Event::Boomerang {
-        frames: display,
-        saved,
-    });
+    if let Some((frames, saved)) = last {
+        let _ = tx.send(Event::Boomerang {
+            frames: frames.iter().map(to_color_image).collect(),
+            saved,
+        });
+    }
     let _ = tx.send(Event::Status(Status::Done));
     ctx.request_repaint();
 }
@@ -803,18 +859,6 @@ fn capture_full(camera: &Camera, context: &Context) -> Result<Capture, String> {
 /// Convert an `image` RGBA buffer into an egui `ColorImage`.
 fn to_color_image(img: &RgbaImage) -> ColorImage {
     ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw())
-}
-
-/// Shrink an image so neither side exceeds `max_side`, preserving aspect ratio.
-fn downscale(img: &RgbaImage, max_side: u32) -> RgbaImage {
-    let (w, h) = (img.width(), img.height());
-    if w <= max_side && h <= max_side {
-        return img.clone();
-    }
-    let scale = f64::from(max_side) / f64::from(w.max(h));
-    let nw = (f64::from(w) * scale).round().max(1.0) as u32;
-    let nh = (f64::from(h) * scale).round().max(1.0) as u32;
-    imageops::resize(img, nw, nh, imageops::FilterType::Triangle)
 }
 
 /// Report a fatal startup error and ask the UI to repaint.
