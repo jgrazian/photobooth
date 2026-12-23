@@ -13,7 +13,9 @@ and `clap`.
 1. **Take Photo** → live preview with a big 3-2-1 countdown overlay.
 2. The camera autofocuses and captures — repeated for the chosen shot count.
 3. The shots are composited into a single grid image, saved to `./captures/`.
-4. The finished screen shows a **QR code**. The guest scans it to open a mobile
+4. The finished screen shows the result plus a **Download your photo!** button,
+   which opens a full-screen **QR code** (with the URL spelled out underneath,
+   and **Back to photobooth** to return). The guest scans it to open a mobile
    web page where they download their collage and individual shots — and can
    browse everything made at the party. **Take New Photo** resets for the
    next guest.
@@ -85,7 +87,8 @@ on a background thread that serves straight off the `./captures/` directory:
 | `/thumb/<id>/<f>` | A small cached thumbnail, for the gallery grids.              |
 | `/dl/<id>/<f>`    | Image bytes as a download (attachment).                       |
 
-The QR shown on the finished screen encodes `<public_url>/s/<session-id>`.
+The QR behind the finished screen's **Download your photo!** button encodes
+`<public_url>/s/<session-id>`.
 
 ### Keeping a party-sized gallery fast
 

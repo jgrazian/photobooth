@@ -52,6 +52,9 @@ pub struct PhotoboothApp {
     config: SessionConfig,
     /// `true` while the full-screen settings picker is up.
     show_config: bool,
+    /// `true` while the full-screen QR page is up (opened from the finished
+    /// screen's "Download your photo!" button).
+    show_qr: bool,
     /// Which take of a repeat run is in flight, as `(index, total)`. `(0, 1)`
     /// for an ordinary single-take session, where no "Take N of M" badge shows.
     run: (usize, usize),
@@ -59,8 +62,8 @@ pub struct PhotoboothApp {
     /// URL guests scan to download the finished set (`<public_url>/s/<id>`).
     /// `Some` once a composite is saved.
     download_url: Option<String>,
-    /// QR-code texture encoding [`Self::download_url`], shown on the finished
-    /// screen.
+    /// QR-code texture encoding [`Self::download_url`], shown full-screen when
+    /// [`Self::show_qr`] is set.
     qr: Option<TextureHandle>,
 
     live: Option<TextureHandle>,
@@ -94,6 +97,7 @@ impl PhotoboothApp {
             error: None,
             config,
             show_config: false,
+            show_qr: false,
             run: (0, 1),
             download_url: None,
             qr: None,
@@ -139,6 +143,7 @@ impl PhotoboothApp {
         self.last_captured = None;
         self.download_url = None;
         self.qr = None;
+        self.show_qr = false;
         self.boomerang.clear();
         self.boomerang_start = None;
         // The thumbnail strip only applies to photo sessions.
@@ -284,6 +289,14 @@ impl eframe::App for PhotoboothApp {
             return;
         }
 
+        // So does the QR page — but only while a finished set is on screen, so
+        // starting a new session drops straight back to the booth.
+        if self.show_qr && matches!(self.phase, Phase::Finished) {
+            ui.painter().rect_filled(full, 0.0, Color32::from_rgb(16, 16, 20));
+            self.draw_qr_screen(ui, full);
+            return;
+        }
+
         // Otherwise: split the window into an image area (top) and control bar (bottom).
         let split_y = (full.max.y - BAR_H).max(full.min.y);
         let image_rect = Rect::from_min_max(full.min, Pos2::new(full.max.x, split_y));
@@ -337,6 +350,7 @@ impl PhotoboothApp {
         }
 
         // Overlays.
+        let mut open_qr = false;
         match self.phase {
             Phase::Connecting => center_message(ui, rect, "Connecting to camera…", Color32::WHITE),
             Phase::Error => self.draw_error_message(ui, rect),
@@ -378,7 +392,10 @@ impl PhotoboothApp {
                 self.draw_run_badge(ui, rect);
             }
             Phase::Compositing => center_message(ui, rect, "Creating your photo…", Color32::WHITE),
-            Phase::Finished => self.draw_qr_panel(ui, rect),
+            Phase::Finished => open_qr = self.draw_download_button(ui, rect),
+        }
+        if open_qr {
+            self.show_qr = true;
         }
 
         // Thumbnail strip of shots taken so far (during an active session).
@@ -490,89 +507,94 @@ impl PhotoboothApp {
         );
     }
 
-    /// QR-code card overlaid on the finished composite (bottom-left corner,
-    /// spilling down over the control bar): a "scan me" prompt, the QR image,
-    /// and the URL as a fallback. Guests scan it to reach their download page
-    /// served by `server.rs`.
-    fn draw_qr_panel(&self, ui: &mut egui::Ui, image_rect: Rect) {
-        let Some(qr) = &self.qr else { return };
+    /// "Download your photo!" button overlaid near the bottom of the finished
+    /// photo. It keeps the QR code off the photo itself — tapping opens the
+    /// full-screen QR page ([`Self::draw_qr_screen`]). Returns whether it was
+    /// tapped this frame. Nothing is drawn until the QR exists (the composite
+    /// may still be saving), so guests can't tap through to a blank page.
+    fn draw_download_button(&self, ui: &mut egui::Ui, image_rect: Rect) -> bool {
+        if self.qr.is_none() {
+            return false;
+        }
+        let w = (image_rect.width() * 0.5).clamp(320.0, 460.0);
+        let h = 76.0;
+        let rect = Rect::from_center_size(
+            Pos2::new(image_rect.center().x, image_rect.max.y - 26.0 - h / 2.0),
+            Vec2::new(w, h),
+        );
+        // Drop shadow plate so the button reads over a bright photo.
+        ui.painter()
+            .rect_filled(rect.expand(6.0), 20.0, Color32::from_black_alpha(110));
+        place_button(ui, rect, "Download your photo!", SELECT, true)
+    }
 
-        let pad = 14.0;
-        // Lay the title out up front so the card can be widened to fit it — the
-        // prompt must never clip, even when the base width lands small.
-        let title_galley = ui.painter().layout_no_wrap(
-            "Scan to get your photos".to_owned(),
-            FontId::proportional(18.0),
+    /// Full-screen QR page, reached from the "Download your photo!" button: the
+    /// code as large as the window allows, the full URL underneath for anyone
+    /// who'd rather type it, and a Back button to the finished photo. Guests
+    /// scan it to reach their download page served by `server.rs`.
+    fn draw_qr_screen(&mut self, ui: &mut egui::Ui, full: Rect) {
+        let cx = full.center().x;
+        let (w, h) = (full.width(), full.height());
+
+        let title_size = (h * 0.055).clamp(18.0, 40.0);
+        let title_y = full.min.y + (h * 0.035).max(8.0);
+        ui.painter().text(
+            Pos2::new(cx, title_y),
+            Align2::CENTER_TOP,
+            "Scan to get your photos",
+            FontId::proportional(title_size),
             Color32::WHITE,
         );
-        let title_h = title_galley.size().y;
-        // Scale to the window's smaller edge so the card stays proportionate on
-        // a tiny (~600px) screen instead of dwarfing the photo, but never let it
-        // fall below the title's own width.
-        let short_edge = image_rect.width().min(image_rect.height() + BAR_H);
-        let card_w = (short_edge * 0.26)
-            .clamp(150.0, 280.0)
-            .max(title_galley.size().x + pad * 2.0);
-        let qr_side = card_w - pad * 2.0;
 
-        // Pre-lay-out the URL (scheme stripped) wrapped to the card width so a
-        // long host/id folds onto multiple lines instead of overflowing; the
-        // card then grows to fit however many lines it takes.
+        // Back button reserved at the bottom, laid out first (like the settings
+        // picker) so the code sizes itself to whatever space is left.
+        let btn_w = (w * 0.4).clamp(240.0, 360.0);
+        let btn_h = (h * 0.12).clamp(40.0, 72.0);
+        let back_rect = Rect::from_center_size(
+            Pos2::new(cx, full.max.y - (h * 0.04).max(8.0) - btn_h / 2.0),
+            Vec2::new(btn_w, btn_h),
+        );
+
+        // The full URL, wrapped to the window so a long host/id folds onto
+        // several lines instead of overflowing.
         let url_galley = self.download_url.as_ref().map(|url| {
-            let text = url
-                .strip_prefix("https://")
-                .or_else(|| url.strip_prefix("http://"))
-                .unwrap_or(url);
             ui.painter().layout(
-                text.to_owned(),
-                FontId::proportional(12.0),
-                Color32::from_gray(160),
-                card_w - pad * 2.0,
+                url.clone(),
+                FontId::proportional((h * 0.032).clamp(13.0, 26.0)),
+                Color32::from_gray(190),
+                w * 0.9,
             )
         });
         let url_h = url_galley.as_ref().map_or(0.0, |g| g.size().y);
 
-        let card_h = pad + title_h + 8.0 + qr_side + 6.0 + url_h + pad;
-        let margin = 18.0;
-        // Anchor to the bottom-left, dropping the card down over the black
-        // control bar (its button is centred, so nothing collides).
-        let window_bottom = image_rect.max.y + BAR_H;
-        let card = Rect::from_min_size(
-            Pos2::new(
-                image_rect.min.x + margin,
-                window_bottom - margin - card_h,
-            ),
-            Vec2::new(card_w, card_h),
-        );
+        let content_top = title_y + title_size + (h * 0.025).max(6.0);
+        let content_bottom = back_rect.top() - (h * 0.025).max(8.0);
+        let content_h = (content_bottom - content_top).max(1.0);
+        let gap = (h * 0.03).clamp(8.0, 28.0);
+        // Square code: as big as the leftover height allows, capped by the width.
+        let side = (content_h - url_h - gap).min(w * 0.9).max(1.0);
+        let qr_top = content_top + (content_h - side - gap - url_h).max(0.0) * 0.5;
+        let qr_rect = Rect::from_min_size(Pos2::new(cx - side / 2.0, qr_top), Vec2::splat(side));
 
-        ui.painter()
-            .rect_filled(card, 16.0, Color32::from_rgba_unmultiplied(20, 20, 26, 235));
-        ui.painter().rect_stroke(
-            card,
-            16.0,
-            Stroke::new(1.0, Color32::from_white_alpha(30)),
-            egui::StrokeKind::Inside,
-        );
-
-        let title_pos = Pos2::new(
-            card.center().x - title_galley.size().x / 2.0,
-            card.min.y + pad,
-        );
-        ui.painter().galley(title_pos, title_galley, Color32::WHITE);
-
-        let qr_rect = Rect::from_min_size(
-            Pos2::new(card.center().x - qr_side / 2.0, card.min.y + pad + title_h + 8.0),
-            Vec2::splat(qr_side),
-        );
-        // Small white margin behind the code so the quiet zone reads on the dark card.
-        ui.painter().rect_filled(qr_rect.expand(6.0), 6.0, Color32::WHITE);
-        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-        ui.painter().image(qr.id(), qr_rect, uv, Color32::WHITE);
+        if let Some(qr) = &self.qr {
+            // White quiet zone so the code scans against the dark page.
+            ui.painter()
+                .rect_filled(qr_rect.expand(side * 0.035), 10.0, Color32::WHITE);
+            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            ui.painter().image(qr.id(), qr_rect, uv, Color32::WHITE);
+        }
 
         if let Some(galley) = url_galley {
             let size = galley.size();
-            let pos = Pos2::new(card.center().x - size.x / 2.0, card.max.y - pad - size.y);
-            ui.painter().galley(pos, galley, Color32::from_gray(160));
+            ui.painter().galley(
+                Pos2::new(cx - size.x / 2.0, qr_rect.max.y + gap),
+                galley,
+                Color32::from_gray(190),
+            );
+        }
+
+        if place_button(ui, back_rect, "Back to photobooth", GREEN, true) {
+            self.show_qr = false;
         }
     }
 
